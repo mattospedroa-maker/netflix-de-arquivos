@@ -1605,14 +1605,59 @@ def _diretores_tmdb(creditos):
             trabalhos = {j.get("job"): j.get("episode_count") or 0
                          for j in p.get("jobs") or []}
             if "Series Director" in trabalhos:
-                achados.append((0, -trabalhos["Series Director"], p["name"]))
+                achados.append((0, -trabalhos["Series Director"], p))
             elif "Director" in trabalhos:
-                achados.append((1, -trabalhos["Director"], p["name"]))
+                achados.append((1, -trabalhos["Director"], p))
         elif p.get("job") == "Director":
-            achados.append((0, 0, p["name"]))
+            achados.append((0, 0, p))
 
     achados.sort(key=lambda a: a[:2])
-    return [_limpar_rotulo(nome) for _, _, nome in achados]
+
+    # Com diretor-chefe, só ele(s); senão, os que dirigiram mais episódios.
+    if achados and achados[0][0] == 0:
+        achados = [a for a in achados if a[0] == 0]
+
+    return [a[2] for a in achados[:MAX_DIRETORES_AUTO]]
+
+
+_NOMES_LATINOS_TMDB = {}
+
+
+def _tem_escrita_asiatica(texto):
+    return any(ord(c) >= 0x2E80 for c in texto or "")
+
+
+def _nome_latino_tmdb(pessoa, chaves):
+    """
+    Muita gente da equipe japonesa vem só em kanji. Procura a grafia
+    ocidental nos «também conhecido como» da pessoa; sem ela, fica o
+    nome original.
+    """
+    nome = pessoa.get("name") or ""
+
+    if not _tem_escrita_asiatica(nome) or not pessoa.get("id"):
+        return nome
+
+    if pessoa["id"] not in _NOMES_LATINOS_TMDB:
+        latino = nome
+
+        try:
+            dados = baixar_json(_tmdb_url(
+                f"/person/{pessoa['id']}", chaves, language="en-US"))
+
+            for outro in dados.get("also_known_as") or []:
+                letras = [c for c in outro if c.isalpha()]
+
+                if letras and not _tem_escrita_asiatica(outro) and all(
+                        ord(c) < 0x250 for c in letras):
+                    latino = outro.strip()
+                    break
+        except Exception:
+            pass
+
+        _NOMES_LATINOS_TMDB[pessoa["id"]] = latino
+
+    return _NOMES_LATINOS_TMDB[pessoa["id"]]
 
 
 def _detalhar_tmdb(cand, tipo, chaves):
@@ -1640,9 +1685,13 @@ def _detalhar_tmdb(cand, tipo, chaves):
     elenco = sorted(creditos.get("cast", []),
                     key=lambda p: p.get("order", 999))
     dados["participantes"] = [
-        _limpar_rotulo(p["name"]) for p in elenco[:10] if p.get("name")
+        _limpar_rotulo(_nome_latino_tmdb(p, chaves))
+        for p in elenco[:MAX_PARTICIPANTES_AUTO] if p.get("name")
     ]
-    diretores = _diretores_tmdb(creditos) or [
+    diretores = [
+        _limpar_rotulo(_nome_latino_tmdb(p, chaves))
+        for p in _diretores_tmdb(creditos)
+    ] or [
         _limpar_rotulo(p["name"]) for p in d.get("created_by", [])
         if p.get("name")
     ]
