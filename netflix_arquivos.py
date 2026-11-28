@@ -1634,6 +1634,11 @@ def _tem_escrita_asiatica(texto):
     return any(ord(c) >= 0x2E80 for c in texto or "")
 
 
+def _eh_grafia_latina(texto):
+    letras = [c for c in texto or "" if c.isalpha()]
+    return bool(letras) and all(ord(c) < 0x250 for c in letras)
+
+
 def _nome_latino_tmdb(pessoa, chaves):
     """
     Muita gente da equipe japonesa vem só em kanji. Procura a grafia
@@ -1652,13 +1657,23 @@ def _nome_latino_tmdb(pessoa, chaves):
             dados = baixar_json(_tmdb_url(
                 f"/person/{pessoa['id']}", chaves, language="en-US"))
 
-            for outro in dados.get("also_known_as") or []:
-                letras = [c for c in outro if c.isalpha()]
+            achado = next(
+                (o.strip() for o in dados.get("also_known_as") or []
+                 if _eh_grafia_latina(o)), None)
 
-                if letras and not _tem_escrita_asiatica(outro) and all(
-                        ord(c) < 0x250 for c in letras):
-                    latino = outro.strip()
-                    break
+            if achado is None:
+                # Sem apelido latino: tenta o nome cadastrado em inglês.
+                traducoes = baixar_json(_tmdb_url(
+                    f"/person/{pessoa['id']}/translations", chaves,
+                    language="en-US")).get("translations") or []
+                achado = next(
+                    ((t.get("data") or {}).get("name", "").strip()
+                     for t in traducoes
+                     if t.get("iso_639_1") in ("en", "pt", "es", "fr")
+                     and _eh_grafia_latina((t.get("data") or {}).get("name"))),
+                    None)
+
+            latino = achado or nome
         except Exception:
             pass
 

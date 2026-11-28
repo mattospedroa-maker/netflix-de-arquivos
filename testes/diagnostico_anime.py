@@ -33,3 +33,7 @@ else:
                 print("   diretor:", d["diretor"][:3], "| elenco:", d["participantes"][:4], "| estúdio:", d["estudio"][:2], "| sinopse:", bool(d["sinopse"]))
         except Exception as e:
             print("TMDB", nome, "ERRO", e)
+
+    if chaves:
+        for pid in (na._NOMES_LATINOS_TMDB or {}):
+            print("   pessoa", pid, "->", na._NOMES_LATINOS_TMDB[pid])
