@@ -5767,6 +5767,25 @@ def tipo_sugerido_para(arquivos):
     return ""
 
 
+_NOMES_DE_CATEGORIA = {
+    "midias", "media", "videos", "downloads", "documentos", "outros",
+    "biblioteca", "acervo", "colecao", "filmes", "series", "livros",
+    "musicas", "albuns", "animes", "desenhos", "documentarios", "novelas",
+    "mangas", "quadrinhos", "hqs", "jogos", "cursos", "ebooks", "audiolivros",
+    "movies", "tv", "shows", "books", "music", "comics",
+}
+
+
+def eh_nome_de_categoria(nome):
+    """«Livros», «Filmes», «Músicas»...: pasta que agrupa obras, não uma obra."""
+    palavras = re.findall(r"\w+", normalizar_texto(nome))
+    return bool(palavras) and all(
+        p in _NOMES_DE_CATEGORIA or p in ALIAS_TIPO or p in TIPOS_CONHECIDOS
+        or p in ("de", "e", "meus", "minhas", "my")
+        for p in palavras
+    ) and any(p not in ("de", "e", "meus", "minhas", "my") for p in palavras)
+
+
 def _parece_um_item_so(arquivos):
     """
     True se os arquivos são partes de UMA obra (episódios, faixas, volumes,
@@ -5875,7 +5894,8 @@ def planejar_biblioteca(arquivos, raiz):
             ]
 
             eh_categoria = nivel < 4 and not temporadas and (
-                (sub_pastas and not sub_diretos)
+                eh_nome_de_categoria(nome)
+                or (sub_pastas and not sub_diretos)
                 or (not sub_pastas and not _parece_um_item_so(sub_diretos))
             )
 
@@ -5889,6 +5909,110 @@ def planejar_biblioteca(arquivos, raiz):
 
     abrir(arquivos, "", 0)
     return planos
+
+
+class CatalogoExistente:
+    """
+    Retrato do que já está no catálogo, para não cadastrar a mesma obra de
+    novo. Montado na thread principal (lê o banco); as consultas podem
+    rodar em qualquer thread. Três níveis, do mais ao menos certeiro:
+    o mesmo caminho, o mesmo arquivo (nome + tamanho, mesmo que esteja em
+    outra pasta ou outro disco) e o mesmo título (com ano e tipo).
+    """
+
+    def __init__(self, db):
+        self.caminhos = {}       # caminho normalizado -> (id, nome)
+        self.arquivos = []       # (nome do arquivo, caminho, id, nome do item)
+        self.titulos = {}        # chave do título -> [(id, nome, ano, perfil)]
+        self._assinaturas = None
+
+        for item_id, nome, texto, tipo in db.conn.execute(
+            "SELECT id, nome, arquivos, tipo FROM itens"
+        ):
+            chave, ano = chave_titulo(nome)
+            perfil = analisar_tipo(tipo or "")[0] if tipo else None
+
+            if chave:
+                self.titulos.setdefault(chave, []).append(
+                    (item_id, nome, ano, perfil))
+
+            for _, arquivos in decodificar_grupos(texto):
+                for _, caminho in arquivos:
+                    try:
+                        self.caminhos.setdefault(
+                            normalizar_caminho_local(caminho), (item_id, nome))
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+
+                    self.arquivos.append(
+                        (os.path.basename(caminho).casefold(), caminho,
+                         item_id, nome))
+
+    def _montar_assinaturas(self):
+        """(nome, tamanho) dos arquivos cadastrados; ausentes ficam de fora."""
+        self._assinaturas = {}
+
+        for nome_arq, caminho, item_id, nome in self.arquivos:
+            try:
+                tamanho = os.path.getsize(caminho)
+            except OSError:
+                continue
+
+            if tamanho > 0:
+                self._assinaturas.setdefault(
+                    (nome_arq, tamanho), (item_id, nome))
+
+    def item_do_arquivo(self, arquivo):
+        """(id, nome) do item que já tem esse arquivo, ou None."""
+        try:
+            chave = normalizar_caminho_local(arquivo["caminho"])
+        except (OSError, ValueError, RuntimeError):
+            chave = arquivo["caminho"]
+
+        if chave in self.caminhos:
+            return self.caminhos[chave]
+
+        if not arquivo.get("tamanho"):
+            return None
+
+        if self._assinaturas is None:
+            self._montar_assinaturas()
+
+        return self._assinaturas.get(
+            (arquivo["nome"].casefold(), arquivo["tamanho"]))
+
+    def item_com_titulo(self, nome, tipo=""):
+        """
+        (id, nome) de um item com o mesmo título. Anos diferentes, ou tipos
+        de família diferente (livro x filme), são obras diferentes.
+        """
+        chave, ano = chave_titulo(nome)
+        perfil = analisar_tipo(tipo)[0] if tipo else None
+
+        for item_id, existente, ano_item, perfil_item in self.titulos.get(chave, []):
+            if ano and ano_item and ano != ano_item:
+                continue
+
+            if perfil and perfil_item and perfil != perfil_item:
+                continue
+
+            return item_id, existente
+
+        return None
+
+    def registrar(self, item_id, nome, tipo, caminhos):
+        """Inclui um item recém-cadastrado (evita repetir na mesma importação)."""
+        chave, ano = chave_titulo(nome)
+        perfil = analisar_tipo(tipo or "")[0] if tipo else None
+
+        if chave:
+            self.titulos.setdefault(chave, []).append((item_id, nome, ano, perfil))
+
+        for caminho in caminhos:
+            try:
+                self.caminhos[normalizar_caminho_local(caminho)] = (item_id, nome)
+            except (OSError, ValueError, RuntimeError):
+                pass
 
 
 def pontos_para_porcentagem(pontos):
@@ -6009,7 +6133,7 @@ class JanelaImportarBiblioteca(tk.Toplevel):
         self._colecao_revisar = None
         self._ultima_atualizacao = 0.0
         self._contagem = {"novos": 0, "revisar": 0, "pulados": 0,
-                          "ja_existiam": 0, "erros": 0}
+                          "ja_existiam": 0, "no_catalogo": 0, "erros": 0}
 
         self.title("Importar biblioteca")
         self.geometry(px_geo("1000x640"))
@@ -6030,9 +6154,9 @@ class JanelaImportarBiblioteca(tk.Toplevel):
         self._raiz = os.path.abspath(pasta)
         self.lbl_status.configure(
             text=f"Analisando «{os.path.basename(self._raiz) or self._raiz}»…")
-        mapa = self.db.mapa_caminhos()
+        self._catalogo = CatalogoExistente(self.db)
         threading.Thread(
-            target=self._trabalho_planejar, args=(self._raiz, mapa),
+            target=self._trabalho_planejar, args=(self._raiz, self._catalogo),
             daemon=True).start()
         self.after(80, self._ler_fila)
 
@@ -6154,7 +6278,7 @@ class JanelaImportarBiblioteca(tk.Toplevel):
 
     # ----- threads (nunca mexem no Tk: só escrevem na fila) -----
 
-    def _trabalho_planejar(self, raiz, mapa):
+    def _trabalho_planejar(self, raiz, catalogo):
         try:
             varredura = varrer_pasta(raiz, cancelamento=self._cancelamento)
             arquivos = filtrar_arquivos(
@@ -6163,18 +6287,18 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             novos, ja_existiam = [], 0
 
             for arquivo in arquivos:
-                try:
-                    chave = normalizar_caminho_local(arquivo["caminho"])
-                except (OSError, ValueError, RuntimeError):
-                    chave = arquivo["caminho"]
-
-                if chave in mapa:
+                if catalogo.item_do_arquivo(arquivo):
                     ja_existiam += 1
                 else:
                     novos.append(arquivo)
 
-            self._fila.put(("plano", planejar_biblioteca(novos, raiz),
-                            ja_existiam))
+            planos = planejar_biblioteca(novos, raiz)
+
+            for plano in planos:
+                plano["existente"] = catalogo.item_com_titulo(
+                    plano["nome"], plano["tipo"])
+
+            self._fila.put(("plano", planos, ja_existiam))
         except Exception as erro:
             self._fila.put(("falha", mensagem_de_erro(erro)))
 
@@ -6262,6 +6386,11 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             return
 
         plano = self._planos[self._idx]
+
+        if plano.get("existente"):
+            self._ja_no_catalogo(plano["existente"])
+            return
+
         self._opcoes, self._escolha = [], None
         self._dados, self._buscando_dados = {}, set()
         self._esperando_dados = False
@@ -6280,6 +6409,12 @@ class JanelaImportarBiblioteca(tk.Toplevel):
         threading.Thread(
             target=self._trabalho_opcoes, args=(self._idx, plano),
             daemon=True).start()
+
+    def _ja_no_catalogo(self, existente):
+        self._contagem["no_catalogo"] += 1
+        self._marcar(self._idx, "=", COR_APAGADA,
+                     f"já no catálogo: {existente[1]}")
+        self.after(1 if self._segundo_plano else 250, self._proximo)
 
     def _receber_opcoes(self, opcoes, melhor):
         self._opcoes, self._escolha = opcoes, melhor
@@ -6404,6 +6539,14 @@ class JanelaImportarBiblioteca(tk.Toplevel):
 
         nome = (titulo_limpo_da_opcao(self._opcoes[self._escolha], nome_base)
                 if dados else nome_base)
+        ano = separar_ano(plano["nome"])[1]
+        existente = self._catalogo.item_com_titulo(
+            f"{nome} ({ano})" if ano else nome, plano["tipo"])
+
+        if existente:
+            self._ja_no_catalogo(existente)
+            return
+
         capa = ""
 
         if dados and dados.get("capa_bytes"):
@@ -6425,6 +6568,9 @@ class JanelaImportarBiblioteca(tk.Toplevel):
                 diretor=junta("diretor", MAX_DIRETORES_AUTO) or plano["autor"],
                 estudio=junta("estudio", MAX_ESTUDIOS_AUTO),
             )
+
+            self._catalogo.registrar(
+                item_id, nome, plano["tipo"], plano["caminhos"])
 
             if revisar:
                 self.db.adicionar_item_colecao(self._colecao_revisar_id(), item_id)
@@ -6463,8 +6609,10 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             partes.append(f"{c['revisar']} para revisar")
         if c["pulados"]:
             partes.append(f"{c['pulados']} pulado(s)")
+        if c["no_catalogo"]:
+            partes.append(f"{c['no_catalogo']} item(ns) já estavam no catálogo")
         if c["ja_existiam"]:
-            partes.append(f"{c['ja_existiam']} arquivo(s) já estavam no catálogo")
+            partes.append(f"{c['ja_existiam']} arquivo(s) já cadastrados")
         if c["erros"]:
             partes.append(f"{c['erros']} com erro")
 
