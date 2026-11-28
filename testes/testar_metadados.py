@@ -8,6 +8,7 @@ se nenhuma palavra-chave vier de lugar nenhum.
 import importlib.util
 import os
 import sys
+import time
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location(
@@ -27,6 +28,7 @@ total = 0
 
 print("== Preencher tudo (Wikipédia/Wikidata) ==")
 for nome, tipo in CASOS:
+    time.sleep(2)  # servidores do GitHub dividem IP: evita o limite da Wikipédia
     try:
         cands = na.buscar_candidatos(nome, tipo)
         escolhido = na.escolher_automatico(cands) or (cands[0] if cands else None)

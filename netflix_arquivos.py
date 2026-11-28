@@ -65,6 +65,7 @@ import re
 import stat
 import unicodedata
 import urllib.request
+import urllib.error
 import urllib.parse
 import zlib
 
@@ -988,14 +989,27 @@ def nome_arquivo_seguro(nome):
     return base[:40] or "item"
 
 
-def _requisitar(url, timeout=12, limite=None):
+def _requisitar(url, timeout=12, limite=None, tentativas=3):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
-    with urllib.request.urlopen(req, timeout=timeout) as resposta:
-        if limite is None:
-            return resposta.read()
+    for tentativa in range(tentativas):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resposta:
+                if limite is None:
+                    return resposta.read()
 
-        return resposta.read(limite + 1)
+                return resposta.read(limite + 1)
+        except urllib.error.HTTPError as erro:
+            # 429/503: a fonte pediu calma; espera um pouco e tenta de novo.
+            if erro.code not in (429, 503) or tentativa == tentativas - 1:
+                raise
+
+            try:
+                espera = float(erro.headers.get("Retry-After") or 0)
+            except ValueError:
+                espera = 0
+
+            time.sleep(min(6.0, max(espera, 1.5 * (tentativa + 1))))
 
 
 def baixar_json(url, timeout=12):
@@ -1178,6 +1192,15 @@ def rotulos_wikidata(ids):
     return rotulos
 
 
+# Assuntos de catálogo que não ajudam a achar nada.
+PALAVRAS_CHAVE_GENERICAS = {
+    "general", "geral", "fiction", "ficcao", "nonfiction", "history and criticism",
+    "criticism and interpretation", "open library staff picks", "accessible book",
+    "protected daisy", "in library", "lending library", "large type books",
+    "juvenile literature", "juvenile fiction", "readers", "translations",
+}
+
+
 def limpar_palavras_chave(palavras, generos=(), limite=None):
     """
     Palavras-chave sem repetição, sem as que já são gêneros e sem rótulos
@@ -1191,7 +1214,11 @@ def limpar_palavras_chave(palavras, generos=(), limite=None):
         palavra = _limpar_rotulo(palavra)
         chave = normalizar_texto(palavra)
 
-        if not palavra or chave in vistos or len(palavra) > 40:
+        if (
+            not palavra or chave in vistos or len(palavra) > 40
+            or "/" in palavra or chave in PALAVRAS_CHAVE_GENERICAS
+            or re.fullmatch(r"[\d\s.,wW-]+", palavra)
+        ):
             continue
 
         vistos.add(chave)
