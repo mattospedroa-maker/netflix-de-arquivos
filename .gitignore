@@ -1,0 +1,8 @@
+# Dados pessoais do catálogo (ficam só no seu PC)
+catalogo.db
+capas/
+backups/
+__pycache__/
+build/
+dist/
+*.spec

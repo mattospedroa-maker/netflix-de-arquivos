@@ -1,0 +1,31 @@
+name: Gerar .exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependências
+        run: pip install pyinstaller Pillow
+      - name: Gerar NetflixDeArquivos.exe
+        run: pyinstaller --onefile --windowed --name NetflixDeArquivos netflix_arquivos.py
+      - name: Publicar no link fixo (release "ultima")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release delete ultima --yes --cleanup-tag || true
+          gh release create ultima dist/NetflixDeArquivos.exe \
+            --title "Última versão" \
+            --notes "Gerado automaticamente a partir de ${GITHUB_SHA::7}."
