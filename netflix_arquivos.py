@@ -86,7 +86,61 @@ except ImportError:
     FILTRO_REDIM = None
 
 
-TAM_CAPA = (140, 200)
+def _ativar_alta_resolucao():
+    """
+    Avisa o Windows que o app desenha no tamanho real da tela. Sem isso, em
+    escalas como 125% ou 150%, o Windows amplia a janela inteira como uma
+    foto e tudo (capas e textos) fica borrado. Devolve a escala da tela
+    (1.0 = 100%). NETFLIX_ESCALA=1.25, por exemplo, força uma escala manual.
+    """
+    manual = os.environ.get("NETFLIX_ESCALA", "").replace(",", ".").strip()
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    try:
+        if manual:
+            return min(4.0, max(1.0, float(manual)))
+    except ValueError:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            dc = ctypes.windll.user32.GetDC(0)
+            dpi = ctypes.windll.gdi32.GetDeviceCaps(dc, 88)  # LOGPIXELSX
+            ctypes.windll.user32.ReleaseDC(0, dc)
+            return min(4.0, max(1.0, dpi / 96.0))
+        except Exception:
+            pass
+
+    return 1.0
+
+
+ESCALA_TELA = _ativar_alta_resolucao()
+
+
+def px(valor):
+    """Converte um tamanho pensado em 100% para a escala da tela."""
+    return int(round(valor * ESCALA_TELA))
+
+
+def px_geo(texto):
+    """'900x540' (pensado em 100%) -> mesmo tamanho na escala da tela."""
+    largura, altura = texto.split("x")
+    return f"{px(int(largura))}x{px(int(altura))}"
+
+
+TAM_CAPA = (px(140), px(200))
 LIMITE_LINHAS_VIRTUAIS = 8   # acima disso, os carrosséis são virtualizados
 ESCALA_MAX_CAPA = 1.5      # maior zoom usado (hover do card)
 COLUNAS_GRID = 7
@@ -235,12 +289,12 @@ def caminho_base():
 DB_PATH = os.path.join(caminho_base(), "catalogo.db")
 PASTA_CAPAS = os.path.join(caminho_base(), "capas")
 AVISO_DESFAZER_MS = 12000
-TAM_PREVIA_FORM = (84, 120)       # prévia da capa no formulário de cadastro
+TAM_PREVIA_FORM = (px(84), px(120))       # prévia da capa no formulário de cadastro
 LIMITE_BUSCA_AUTO_S = 45          # a busca automática nunca gira para sempre
 COR_ERRO_BUSCA = "#b00020"
 COR_AVISO_BUSCA = "#b36b00"
 MIN_EPISODIOS_GRADE = 12      # a partir daqui os arquivos viram grade
-LARGURA_CELULA_EPISODIO = 270 # largura-alvo de cada coluna da grade
+LARGURA_CELULA_EPISODIO = px(270) # largura-alvo de cada coluna da grade
 MAX_COLUNAS_EPISODIOS = 4
 
 
@@ -1589,6 +1643,44 @@ MODOS_CAPA = (
 )
 
 
+LIMITE_RECORTE_AUTO = 0.25   # até 25% de diferença do formato do card: recorta
+
+
+def enquadrar_capa_auto(imagem, tamanho):
+    """
+    Enquadramento automático da capa no card (largura, altura), sem esticar.
+    Se a imagem já tem quase o formato de pôster, recorta o centro e
+    preenche o card. Se é bem diferente (álbum quadrado, imagem horizontal),
+    mostra a imagem inteira sobre uma versão desfocada e escurecida dela.
+    """
+    from PIL import ImageFilter
+
+    largura, altura = tamanho
+    imagem = imagem.convert("RGB")
+    proporcao = (imagem.width / imagem.height) / (largura / altura)
+
+    def recortar(im):
+        escala = max(largura / im.width, altura / im.height)
+        novo = (max(1, round(im.width * escala)),
+                max(1, round(im.height * escala)))
+        redim = im.resize(novo, FILTRO_REDIM)
+        esq = (novo[0] - largura) // 2
+        topo = (novo[1] - altura) // 2
+        return redim.crop((esq, topo, esq + largura, topo + altura))
+
+    if abs(proporcao - 1) <= LIMITE_RECORTE_AUTO:
+        return recortar(imagem)
+
+    fundo = recortar(imagem).filter(
+        ImageFilter.GaussianBlur(max(4, largura // 15)))
+    fundo = Image.blend(fundo, Image.new("RGB", fundo.size, "#000000"), 0.45)
+    frente = imagem.copy()
+    frente.thumbnail((largura, altura), FILTRO_REDIM)
+    fundo.paste(frente, ((largura - frente.width) // 2,
+                         (altura - frente.height) // 2))
+    return fundo
+
+
 def diagnosticar_capa(caminho):
     """'sem_capa' | 'ausente' | 'invalida' | 'ok' (sem alterar nada)."""
     if not caminho:
@@ -1920,7 +2012,7 @@ class JanelaSeletorCapa(tk.Toplevel):
         self.var_estado = tk.StringVar(value="")
         ttk.Label(
             corpo, textvariable=self.var_estado, style="EscuroCinza.TLabel",
-            wraplength=360
+            wraplength=px(360)
         ).pack(pady=(6, 2))
 
         self.var_modo = tk.StringVar(value=MODOS_CAPA[0][1])
@@ -1937,7 +2029,7 @@ class JanelaSeletorCapa(tk.Toplevel):
 
         if not PIL_DISPONIVEL:
             ttk.Label(
-                corpo, style="EscuroCinza.TLabel", wraplength=360,
+                corpo, style="EscuroCinza.TLabel", wraplength=px(360),
                 text="Pillow não está instalado: a imagem será copiada sem "
                      "enquadramento e sem prévia."
             ).pack()
@@ -4932,8 +5024,8 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
         self._avisos = []
 
         self.title("Localizar pastas não cadastradas")
-        self.geometry("900x540")
-        self.minsize(600, 380)
+        self.geometry(px_geo("900x540"))
+        self.minsize(px(600), px(380))
         self.transient(master)
 
         self.protocol("WM_DELETE_WINDOW", self.fechar)
@@ -4955,7 +5047,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
                 "Escolha o diretório raiz. A busca examina somente "
                 "as pastas imediatamente dentro dele."
             ),
-            wraplength=800
+            wraplength=px(800)
         ).pack(anchor="w", pady=(0, 10))
 
         linha_raiz = ttk.Frame(form)
@@ -4999,7 +5091,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
                 "de diretórios."
             ),
             foreground="gray",
-            wraplength=800
+            wraplength=px(800)
         ).pack(anchor="w", pady=(0, 10))
 
         barra = ttk.Frame(form)
@@ -5023,7 +5115,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
         ttk.Label(
             form,
             textvariable=self.var_status,
-            wraplength=800
+            wraplength=px(800)
         ).pack(anchor="w", pady=(0, 8))
 
         area_lista = ttk.Frame(form)
@@ -5090,7 +5182,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
                 "A busca não modifica o banco nem os arquivos."
             ),
             foreground="gray",
-            wraplength=800
+            wraplength=px(800)
         ).pack(anchor="w", pady=(8, 0))
 
         self.entry_raiz.focus_set()
@@ -5325,7 +5417,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
 
         janela = tk.Toplevel(self)
         janela.title("Avisos da busca")
-        janela.geometry("750x420")
+        janela.geometry(px_geo("750x420"))
         janela.transient(self)
 
         ttk.Label(
@@ -5334,7 +5426,7 @@ class JanelaPastasNaoCadastradas(tk.Toplevel):
                 "Estas ocorrências não puderam ser verificadas. "
                 "Os resultados podem não incluir todas as pastas."
             ),
-            wraplength=700
+            wraplength=px(700)
         ).pack(anchor="w", padx=12, pady=12)
 
         area = ttk.Frame(janela)
@@ -5460,7 +5552,7 @@ def configurar_tema_escuro(widget):
     )
     estilo.configure(
         "Escuro.Treeview", background=base, fieldbackground=base,
-        foreground="white", rowheight=24, borderwidth=0
+        foreground="white", rowheight=px(24), borderwidth=0
     )
     estilo.map(
         "Escuro.Treeview",
@@ -5547,8 +5639,8 @@ class JanelaImportarPasta(tk.Toplevel):
         self._raiz = ""
 
         self.title("Importar pasta")
-        self.geometry("1000x680")
-        self.minsize(720, 480)
+        self.geometry(px_geo("1000x680"))
+        self.minsize(px(720), px(480))
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._fechar)
         self.bind("<Destroy>", self._ao_destruir, add="+")
@@ -5559,7 +5651,7 @@ class JanelaImportarPasta(tk.Toplevel):
             corpo, text="Importar pasta", style="EscuroTitulo.TLabel"
         ).pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=900,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(900),
             text="Os arquivos originais não são movidos, renomeados nem "
                  "apagados: o catálogo só guarda os caminhos."
         ).pack(anchor="w", pady=(0, 8))
@@ -5643,7 +5735,7 @@ class JanelaImportarPasta(tk.Toplevel):
         )
         ttk.Label(
             corpo, textvariable=self.var_status, style="Escuro.TLabel",
-            wraplength=940
+            wraplength=px(940)
         ).pack(anchor="w", pady=(8, 4))
 
         area = ttk.Frame(corpo, style="Escuro.TFrame")
@@ -5687,7 +5779,7 @@ class JanelaImportarPasta(tk.Toplevel):
         self.var_detalhe = tk.StringVar(value="")
         ttk.Label(
             corpo, textvariable=self.var_detalhe, style="EscuroCinza.TLabel",
-            wraplength=940
+            wraplength=px(940)
         ).pack(anchor="w", pady=(4, 0))
 
         edicao = ttk.Frame(corpo, style="Escuro.TFrame")
@@ -6252,8 +6344,8 @@ class JanelaRevisaoMetadados(tk.Toplevel):
         self._foto = None
         self._concluido = False
         self.title("Revisar dados encontrados")
-        self.geometry("860x560")
-        self.minsize(560, 360)
+        self.geometry(px_geo("860x560"))
+        self.minsize(px(560), px(360))
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._cancelar)
 
@@ -6264,20 +6356,20 @@ class JanelaRevisaoMetadados(tk.Toplevel):
             text=f"Dados de «{dados.get('titulo', '')}»"
         ).pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=800,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(800),
             text="Marque o que deseja aplicar. Campos que você já preencheu "
                  "vêm desmarcados e só são substituídos se você marcar."
         ).pack(anchor="w", pady=(0, 8))
 
         if dados.get("erros"):
             ttk.Label(
-                corpo, style="EscuroCinza.TLabel", wraplength=800,
+                corpo, style="EscuroCinza.TLabel", wraplength=px(800),
                 text="Avisos da fonte: " + "; ".join(dados["erros"])
             ).pack(anchor="w", pady=(0, 6))
 
         if not self.linhas:
             ttk.Label(
-                corpo, style="Escuro.TLabel", wraplength=800,
+                corpo, style="Escuro.TLabel", wraplength=px(800),
                 text="Nenhuma informação nova: tudo que a fonte trouxe já "
                      "está no formulário (ou ela não trouxe nada). "
                      "Você pode preencher manualmente."
@@ -6309,11 +6401,11 @@ class JanelaRevisaoMetadados(tk.Toplevel):
                 ).grid(row=r, column=0, sticky="nw", padx=(0, 10), pady=6)
                 ttk.Label(
                     quadro, text="Atual: " + (linha["atual"] or "(vazio)"),
-                    style="EscuroCinza.TLabel", wraplength=300, justify="left"
+                    style="EscuroCinza.TLabel", wraplength=px(300), justify="left"
                 ).grid(row=r, column=1, sticky="nw", padx=4, pady=6)
                 ttk.Label(
                     quadro, text="Encontrado: " + linha["novo"],
-                    style="Escuro.TLabel", wraplength=300, justify="left"
+                    style="Escuro.TLabel", wraplength=px(300), justify="left"
                 ).grid(row=r, column=2, sticky="nw", padx=4, pady=6)
 
             self._mostrar_capa(corpo)
@@ -6381,8 +6473,8 @@ class JanelaPesquisaMetadados(tk.Toplevel):
         self._ocupado = False
         self._candidatos = []
         self.title("Pesquisar metadados")
-        self.geometry("880x540")
-        self.minsize(620, 400)
+        self.geometry(px_geo("880x540"))
+        self.minsize(px(620), px(400))
         self.transient(master)
         self.bind("<Destroy>", self._ao_destruir, add="+")
 
@@ -6438,7 +6530,7 @@ class JanelaPesquisaMetadados(tk.Toplevel):
         )
         ttk.Label(
             corpo, textvariable=self.var_status, style="Escuro.TLabel",
-            wraplength=820
+            wraplength=px(820)
         ).pack(anchor="w", pady=8)
 
         area = ttk.Frame(corpo, style="Escuro.TFrame")
@@ -6651,8 +6743,8 @@ class JanelaEdicaoLote(tk.Toplevel):
         self._capa_nova = None
         self._mudancas = []
         self.title(f"Editar {len(self.ids)} item(ns) em lote")
-        self.geometry("820x640")
-        self.minsize(640, 480)
+        self.geometry(px_geo("820x640"))
+        self.minsize(px(640), px(480))
         self.transient(master)
 
         corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
@@ -6662,7 +6754,7 @@ class JanelaEdicaoLote(tk.Toplevel):
             text=f"Editar {len(self.ids)} item(ns) em lote"
         ).pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=760,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(760),
             text="Escolha o que mudar. «Não alterar» mantém o campo como está. "
                  "Veja a prévia antes de aplicar; nada é gravado até lá."
         ).pack(anchor="w", pady=(0, 8))
@@ -6966,8 +7058,8 @@ class JanelaOrganizarArquivos(tk.Toplevel):
         self._original = codificar_grupos(self.grupos)
         self._pilha_desfazer = []
         self.title(f"Organizar arquivos — {self.nome_item}")
-        self.geometry("980x640")
-        self.minsize(700, 460)
+        self.geometry(px_geo("980x640"))
+        self.minsize(px(700), px(460))
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._tentar_fechar)
 
@@ -6978,7 +7070,7 @@ class JanelaOrganizarArquivos(tk.Toplevel):
             text=f"Organizar arquivos — {self.nome_item}"
         ).pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=920,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(920),
             text="Só o catálogo muda: os arquivos no disco nunca são movidos, "
                  "renomeados ou apagados. Selecione várias linhas com Ctrl/Shift."
         ).pack(anchor="w", pady=(0, 6))
@@ -6993,8 +7085,8 @@ class JanelaOrganizarArquivos(tk.Toplevel):
         )
         self.arvore.heading("#0", text="Grupo / rótulo")
         self.arvore.heading("caminho", text="Caminho")
-        self.arvore.column("#0", width=380)
-        self.arvore.column("caminho", width=520)
+        self.arvore.column("#0", width=px(380))
+        self.arvore.column("caminho", width=px(520))
         self.arvore.grid(row=0, column=0, sticky="nsew")
         vs = ttk.Scrollbar(area, orient="vertical", command=self.arvore.yview)
         vs.grid(row=0, column=1, sticky="ns")
@@ -7456,7 +7548,7 @@ class JanelaRegraRotulos(tk.Toplevel):
         self.var_b.trace_add("write", lambda *_: self._atualizar())
         self.var_previa = tk.StringVar()
         ttk.Label(corpo, textvariable=self.var_previa, style="EscuroCinza.TLabel",
-                  wraplength=460, justify="left").pack(anchor="w")
+                  wraplength=px(460), justify="left").pack(anchor="w")
         botoes = ttk.Frame(corpo, style="Escuro.TFrame")
         botoes.pack(fill="x", pady=(10, 0))
         ttk.Button(botoes, text="Aplicar", style="Destaque.TButton",
@@ -7503,7 +7595,7 @@ class DialogoEscolha(tk.Toplevel):
         corpo = ttk.Frame(self, padding=16, style="Escuro.TFrame")
         corpo.pack(fill="both", expand=True)
         ttk.Label(
-            corpo, text=texto, style="Escuro.TLabel", wraplength=460,
+            corpo, text=texto, style="Escuro.TLabel", wraplength=px(460),
             justify="left"
         ).pack(anchor="w", pady=(0, 12))
         botoes = ttk.Frame(corpo, style="Escuro.TFrame")
@@ -7541,13 +7633,13 @@ class JanelaLixeira(tk.Toplevel):
         self.configure(bg=FUNDO_CARD)
         self.db, self.ao_restaurar = db, ao_restaurar
         self.title("Lixeira")
-        self.geometry("620x420")
+        self.geometry(px_geo("620x420"))
         self.transient(master)
         corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
         corpo.pack(fill="both", expand=True)
         ttk.Label(corpo, text="Lixeira", style="EscuroTitulo.TLabel").pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=560,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(560),
             text=f"Itens removidos ficam aqui por {LIXEIRA_DIAS_PADRAO} dias "
                  "e podem ser restaurados (com favorito e coleções)."
         ).pack(anchor="w", pady=(0, 8))
@@ -7556,8 +7648,8 @@ class JanelaLixeira(tk.Toplevel):
             style="Escuro.Treeview", selectmode="browse")
         self.arvore.heading("nome", text="Item")
         self.arvore.heading("quando", text="Removido em")
-        self.arvore.column("nome", width=360)
-        self.arvore.column("quando", width=170)
+        self.arvore.column("nome", width=px(360))
+        self.arvore.column("quando", width=px(170))
         self.arvore.pack(fill="both", expand=True)
         botoes = ttk.Frame(corpo, style="Escuro.TFrame")
         botoes.pack(fill="x", pady=(8, 0))
@@ -7615,15 +7707,15 @@ class JanelaBackup(tk.Toplevel):
         self.db, self.ao_restaurar = db, ao_restaurar
         self.gerenciador = GerenciadorBackup(db)
         self.title("Backup e restauração")
-        self.geometry("760x600")
-        self.minsize(600, 480)
+        self.geometry(px_geo("760x600"))
+        self.minsize(px(600), px(480))
         self.transient(master)
         corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
         corpo.pack(fill="both", expand=True)
         ttk.Label(corpo, text="Backup e restauração",
                   style="EscuroTitulo.TLabel").pack(anchor="w")
         ttk.Label(
-            corpo, style="EscuroCinza.TLabel", wraplength=700,
+            corpo, style="EscuroCinza.TLabel", wraplength=px(700),
             text="Os backups guardam o catálogo (itens, favoritos, coleções, "
                  "histórico). O pacote ZIP inclui também as capas. Os arquivos "
                  "de mídia não são copiados."
@@ -7673,7 +7765,7 @@ class JanelaBackup(tk.Toplevel):
         self.var_status = tk.StringVar(
             value=f"Pasta: {self.gerenciador.pasta}")
         ttk.Label(corpo, textvariable=self.var_status, style="EscuroCinza.TLabel",
-                  wraplength=700).pack(anchor="w")
+                  wraplength=px(700)).pack(anchor="w")
         ttk.Button(corpo, text="Fechar", style="Escuro.TButton",
                    command=self.destroy).pack(anchor="e", pady=(6, 0))
         self._carregar()
@@ -7998,7 +8090,7 @@ class Notificador:
         quadro = tk.Frame(self.root, bg=cor, highlightthickness=1,
                           highlightbackground="#444444")
         rotulo = tk.Label(quadro, text=texto, bg=cor, fg="white",
-                          font=("Segoe UI", 10), wraplength=520,
+                          font=("Segoe UI", 10), wraplength=px(520),
                           justify="left")
         rotulo.pack(side="left", padx=(12, 12), pady=8)
         toast = {
@@ -8320,10 +8412,9 @@ class CacheFotos:
         if capa_path and os.path.exists(capa_path):
             try:
                 with Image.open(capa_path) as original:
-                    original.draft("RGB", self.TAM_BASE)
-                    base = original.convert("RGB").resize(
-                        self.TAM_BASE, FILTRO_REDIM
-                    )
+                    original.draft(
+                        "RGB", (self.TAM_BASE[0] * 2, self.TAM_BASE[1] * 2))
+                    base = enquadrar_capa_auto(original, self.TAM_BASE)
             except Exception:
                 base = None
 
@@ -8438,8 +8529,8 @@ class CardWidget(tk.Frame):
         super().__init__(
             master,
             bg=FUNDO_CARD,
-            width=TAM_CAPA[0] + 16,
-            height=TAM_CAPA[1] + 80
+            width=TAM_CAPA[0] + px(16),
+            height=TAM_CAPA[1] + px(80)
         )
 
         self.item = item
@@ -8913,8 +9004,8 @@ class JanelaCadastro(tk.Toplevel):
         self._job_auto = None
 
         self.title("Editar Item" if item else "Adicionar Item")
-        self.geometry("720x650")
-        self.minsize(500, 350)
+        self.geometry(px_geo("720x650"))
+        self.minsize(px(500), px(350))
         self.resizable(True, True)
 
         instalar_roda_local(self)
@@ -8993,7 +9084,7 @@ class JanelaCadastro(tk.Toplevel):
                 f"{MAX_PARTICIPANTES_AUTO}), diretor e estúdio. Você revisa "
                 "antes: nada é sobrescrito sem confirmação."
             ),
-            foreground="gray", wraplength=480, justify="left"
+            foreground="gray", wraplength=px(480), justify="left"
         )
         self.lbl_status_tudo.pack(side="left", padx=10)
 
@@ -9076,7 +9167,7 @@ class JanelaCadastro(tk.Toplevel):
         self.btn_buscar_sinopse.pack(side="left", padx=10)
 
         self.lbl_status_sinopse = ttk.Label(
-            self.form, text="", foreground="gray", wraplength=650
+            self.form, text="", foreground="gray", wraplength=px(650)
         )
         self.lbl_status_sinopse.pack(anchor="w", pady=(4, 0))
 
@@ -9272,7 +9363,7 @@ class JanelaCadastro(tk.Toplevel):
         area = ttk.Frame(wrapper)
         area.pack(fill="x")
 
-        canvas = tk.Canvas(area, height=90, highlightthickness=0)
+        canvas = tk.Canvas(area, height=px(90), highlightthickness=0)
         canvas._rolagem_vertical = True
 
         scrollbar = ttk.Scrollbar(
@@ -9820,7 +9911,7 @@ class JanelaCadastro(tk.Toplevel):
 
         janela = tk.Toplevel(self)
         janela.title("Qual é o item correto?")
-        janela.geometry("640x280")
+        janela.geometry(px_geo("640x280"))
         janela.transient(self)
 
         ttk.Label(
@@ -10095,8 +10186,8 @@ class AssistenteCadastro(tk.Toplevel):
         self._sinopse_inicial = extras.get("sinopse", "")
 
         self.title("Cadastro guiado" + (" — editar" if item else ""))
-        self.geometry("820x640")
-        self.minsize(640, 520)
+        self.geometry(px_geo("820x640"))
+        self.minsize(px(640), px(520))
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._tentar_fechar)
         self.bind("<Escape>", lambda e: self._tentar_fechar())
@@ -10200,7 +10291,7 @@ class AssistenteCadastro(tk.Toplevel):
     def _montar_passo2(self):
         quadro = ttk.Frame(self.area, style="Escuro.TFrame")
         ttk.Label(
-            quadro, style="EscuroCinza.TLabel", wraplength=720,
+            quadro, style="EscuroCinza.TLabel", wraplength=px(720),
             text="Pesquise sinopse, gêneros, participantes e capa em fontes "
                  "online. Você revisa e escolhe o que aplicar — nada é "
                  "sobrescrito sem confirmação. Pode pular este passo."
@@ -10220,7 +10311,7 @@ class AssistenteCadastro(tk.Toplevel):
                   style="EscuroCinza.TLabel").pack(anchor="w")
         self.var_status2 = tk.StringVar()
         ttk.Label(quadro, textvariable=self.var_status2, style="Escuro.TLabel",
-                  wraplength=720).pack(anchor="w", pady=8)
+                  wraplength=px(720)).pack(anchor="w", pady=8)
         self._atualizar_rotulo_capa()
         return quadro
 
@@ -10244,7 +10335,7 @@ class AssistenteCadastro(tk.Toplevel):
     def _montar_passo3(self):
         quadro = ttk.Frame(self.area, style="Escuro.TFrame")
         ttk.Label(
-            quadro, style="EscuroCinza.TLabel", wraplength=720,
+            quadro, style="EscuroCinza.TLabel", wraplength=px(720),
             text="Adicione os arquivos do item. Importe uma pasta inteira "
                  "(com prévia e detecção de episódios) ou escolha arquivos "
                  "avulsos. Os arquivos originais nunca são alterados."
@@ -10269,8 +10360,8 @@ class AssistenteCadastro(tk.Toplevel):
                                    style="Escuro.Treeview", selectmode="extended")
         self.arvore.heading("#0", text="Grupo / rótulo")
         self.arvore.heading("caminho", text="Caminho")
-        self.arvore.column("#0", width=300)
-        self.arvore.column("caminho", width=420)
+        self.arvore.column("#0", width=px(300))
+        self.arvore.column("caminho", width=px(420))
         self.arvore.grid(row=0, column=0, sticky="nsew")
         vs = ttk.Scrollbar(area, orient="vertical", command=self.arvore.yview)
         vs.grid(row=0, column=1, sticky="ns")
@@ -10345,7 +10436,7 @@ class AssistenteCadastro(tk.Toplevel):
             state="disabled", height=18)
         self.texto_revisao.pack(fill="both", expand=True)
         self.var_avisos = tk.StringVar()
-        ttk.Label(quadro, textvariable=self.var_avisos, wraplength=720,
+        ttk.Label(quadro, textvariable=self.var_avisos, wraplength=px(720),
                   foreground="#ffb347", background=FUNDO_CARD).pack(
                       anchor="w", pady=6)
         return quadro
@@ -10553,8 +10644,8 @@ class CarrosselLinha(tk.Frame):
         self._hover_t = 0.0
         self._anim_hover = Animador(self)
 
-        self.largura_slot = TAM_CAPA[0] + 20
-        self.altura_canvas = TAM_CAPA[1] + 60
+        self.largura_slot = TAM_CAPA[0] + px(20)
+        self.altura_canvas = TAM_CAPA[1] + px(60)
         self._largura_desenhada = -1
         self._item_por_id = {}
 
@@ -11160,10 +11251,10 @@ class GradeBiblioteca(tk.Frame):
     - O número de colunas acompanha a largura (a capa nunca encolhe).
     """
 
-    MARGEM_X = 8
-    MARGEM_Y = 8
-    LARGURA_CELULA = TAM_CAPA[0] + 16 + 2 * MARGEM_X
-    ALTURA_CELULA = TAM_CAPA[1] + 80 + 2 * MARGEM_Y
+    MARGEM_X = px(8)
+    MARGEM_Y = px(8)
+    LARGURA_CELULA = TAM_CAPA[0] + px(16) + 2 * MARGEM_X
+    ALTURA_CELULA = TAM_CAPA[1] + px(80) + 2 * MARGEM_Y
     LINHAS_FOLGA = 2          # linhas extras acima/abaixo da área visível
     LINHAS_PRE_CARGA = 3      # linhas além da folga cujas capas são pré-lidas
     MAX_LIVRES = 90           # cards reserva mantidos (o resto é destruído)
@@ -11336,7 +11427,7 @@ class GradeBiblioteca(tk.Frame):
     def _posicionar(self, card, indice):
         linha, coluna = divmod(indice, self.colunas)
         x = self._esquerda + coluna * self._largura_celula + (
-            self._largura_celula - (TAM_CAPA[0] + 16)) / 2
+            self._largura_celula - (TAM_CAPA[0] + px(16))) / 2
         y = self._topo + linha * self.ALTURA_CELULA + self.MARGEM_Y
         id_janela = self._id_janela[card]
         self.viewport.coords(id_janela, int(x), int(y))
@@ -11728,7 +11819,7 @@ class JanelaColecoesItem(tk.Toplevel):
         tk.Label(
             self, text=f"📁 Coleções de “{item[1]}”",
             bg=FUNDO_CARD, fg="white", font=("Segoe UI", 11, "bold"),
-            wraplength=360, justify="left"
+            wraplength=px(360), justify="left"
         ).pack(anchor="w", padx=16, pady=(14, 4))
 
         tk.Label(
@@ -11741,7 +11832,7 @@ class JanelaColecoesItem(tk.Toplevel):
 
         self.canvas = tk.Canvas(
             moldura, bg=FUNDO_CARD, highlightthickness=0,
-            width=360, height=190
+            width=px(360), height=px(190)
         )
         self.canvas._rolagem_vertical = True
         self.canvas.pack(fill="both", expand=True)
@@ -12170,7 +12261,10 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("Netflix de Arquivos")
-        self.root.geometry("1150x720")
+        largura, altura = px(1150), px(720)
+        largura = min(largura, int(self.root.winfo_screenwidth() * 0.92))
+        altura = min(altura, int(self.root.winfo_screenheight() * 0.88))
+        self.root.geometry(f"{largura}x{altura}")
         self.root.configure(bg=FUNDO)
 
         aplicar_tema_base(self.root)
@@ -13487,7 +13581,7 @@ class App:
             + self.entry_busca.winfo_height()
         )
         largura = self.entry_busca.winfo_width()
-        popup.geometry(f"{largura}x{len(sugestoes) * 34}+{x}+{y}")
+        popup.geometry(f"{largura}x{len(sugestoes) * px(34)}+{x}+{y}")
 
         for tipo, valor in sugestoes:
             if tipo == "item":
@@ -14336,7 +14430,7 @@ class App:
             label_sinopse = tk.Label(
                 info, text=sinopse, bg=FUNDO_CARD, fg="#cccccc",
                 font=("Segoe UI", 9), anchor="w",
-                justify="left", wraplength=600
+                justify="left", wraplength=px(600)
             )
             label_sinopse.pack(fill="x", pady=(0, 6))
 
@@ -14456,7 +14550,7 @@ class App:
 
             tk.Label(
                 linha, text=texto, bg=FUNDO_CARD, fg="#dddddd", font=fonte,
-                anchor="w", justify="left", wraplength=560
+                anchor="w", justify="left", wraplength=px(560)
             ).pack(side="top", anchor="w", pady=(0, 4))
 
             botoes = tk.Frame(linha, bg=FUNDO_CARD)
@@ -14487,7 +14581,7 @@ class App:
             linha_prog = tk.Frame(painel, bg=FUNDO_CARD)
             linha_prog.pack(fill="x", pady=(0, 6))
             barra = tk.Canvas(
-                linha_prog, width=220, height=10, bg="#333",
+                linha_prog, width=px(220), height=px(10), bg="#333",
                 highlightthickness=0)
             barra.pack(side="left")
             barra.create_rectangle(
@@ -14932,7 +15026,7 @@ class App:
                     linha, text=caminho,
                     bg=FUNDO_CARD, fg="#777777",
                     font=("Segoe UI", 8),
-                    anchor="w", justify="left", wraplength=400
+                    anchor="w", justify="left", wraplength=px(400)
                 ).pack(side="left", padx=10, fill="x", expand=True)
 
                 linhas.append(linha)
@@ -15099,7 +15193,7 @@ class App:
                      "(adicione palavras-chave/gêneros em comum "
                      "com outros itens).",
                 bg=FUNDO, fg="gray",
-                font=("Segoe UI", 10), wraplength=1000, justify="left"
+                font=("Segoe UI", 10), wraplength=px(1000), justify="left"
             ).pack(anchor="w", padx=15, pady=(20, 10))
 
         mesmos = self.db.mesmos_participantes(item_id, participantes)
@@ -15298,6 +15392,10 @@ def aplicar_icone(root):
 def main():
     ocultar_console_proprio()
     root = tk.Tk()
+
+    if os.environ.get("NETFLIX_ESCALA"):
+        # Escala manual: os textos acompanham as capas.
+        root.tk.call("tk", "scaling", ESCALA_TELA * 96 / 72)
     aplicar_icone(root)
 
     def mostrar_erro_callback(tipo, valor, tb):
@@ -15305,7 +15403,7 @@ def main():
 
         janela = tk.Toplevel(root)
         janela.title("Erro no programa")
-        janela.geometry("750x450")
+        janela.geometry(px_geo("750x450"))
 
         ttk.Label(
             janela,
@@ -15334,7 +15432,7 @@ def main():
 
         janela_erro = tk.Tk()
         janela_erro.title("Erro ao iniciar o programa")
-        janela_erro.geometry("750x450")
+        janela_erro.geometry(px_geo("750x450"))
 
         tk.Label(
             janela_erro,
