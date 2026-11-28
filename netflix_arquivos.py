@@ -65,6 +65,7 @@ import re
 import stat
 import unicodedata
 import urllib.request
+import urllib.error
 import urllib.parse
 import zlib
 
@@ -156,6 +157,7 @@ ATRASO_BUSCA_MS = 250      # espera ao digitar antes de refazer a tela
 
 # Preenchimento automático (botão "Preencher tudo")
 MAX_PARTICIPANTES_AUTO = 7
+MAX_PALAVRAS_CHAVE_AUTO = 8
 MAX_GENEROS_AUTO = 4       # cada gênero vira uma linha na tela inicial
 MAX_DIRETORES_AUTO = 3
 MAX_ESTUDIOS_AUTO = 3
@@ -923,14 +925,17 @@ PERFIS_PROPRIEDADES = {
     "audiovisual": {
         "genero": ("P136",), "elenco": ("P161", "P725"),
         "diretor": ("P57", "P170"), "estudio": ("P272",),
+        "palavras": ("P921", "P840", "P2408"),
     },
     "livro": {
         "genero": ("P136",), "elenco": ("P674",),
         "diretor": ("P50", "P110"), "estudio": ("P123",),
+        "palavras": ("P921", "P840", "P2408"),
     },
     "musica": {
         "genero": ("P136",), "elenco": ("P175",),
         "diretor": ("P162",), "estudio": ("P264",),
+        "palavras": ("P921", "P495"),
     },
 }
 
@@ -984,14 +989,27 @@ def nome_arquivo_seguro(nome):
     return base[:40] or "item"
 
 
-def _requisitar(url, timeout=12, limite=None):
+def _requisitar(url, timeout=12, limite=None, tentativas=3):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
-    with urllib.request.urlopen(req, timeout=timeout) as resposta:
-        if limite is None:
-            return resposta.read()
+    for tentativa in range(tentativas):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resposta:
+                if limite is None:
+                    return resposta.read()
 
-        return resposta.read(limite + 1)
+                return resposta.read(limite + 1)
+        except urllib.error.HTTPError as erro:
+            # 429/503: a fonte pediu calma; espera um pouco e tenta de novo.
+            if erro.code not in (429, 503) or tentativa == tentativas - 1:
+                raise
+
+            try:
+                espera = float(erro.headers.get("Retry-After") or 0)
+            except ValueError:
+                espera = 0
+
+            time.sleep(min(6.0, max(espera, 1.5 * (tentativa + 1))))
 
 
 def baixar_json(url, timeout=12):
@@ -1174,6 +1192,44 @@ def rotulos_wikidata(ids):
     return rotulos
 
 
+# Assuntos de catálogo que não ajudam a achar nada.
+PALAVRAS_CHAVE_GENERICAS = {
+    "general", "geral", "fiction", "ficcao", "nonfiction", "history and criticism",
+    "criticism and interpretation", "open library staff picks", "accessible book",
+    "protected daisy", "in library", "lending library", "large type books",
+    "juvenile literature", "juvenile fiction", "readers", "translations",
+}
+
+
+def limpar_palavras_chave(palavras, generos=(), limite=None):
+    """
+    Palavras-chave sem repetição, sem as que já são gêneros e sem rótulos
+    longos demais (frases inteiras não servem como tag).
+    """
+    limite = limite or MAX_PALAVRAS_CHAVE_AUTO
+    vistos = {normalizar_texto(g) for g in generos}
+    resultado = []
+
+    for palavra in palavras:
+        palavra = _limpar_rotulo(palavra)
+        chave = normalizar_texto(palavra)
+
+        if (
+            not palavra or chave in vistos or len(palavra) > 40
+            or "/" in palavra or chave in PALAVRAS_CHAVE_GENERICAS
+            or re.fullmatch(r"[\d\s.,wW-]+", palavra)
+        ):
+            continue
+
+        vistos.add(chave)
+        resultado.append(palavra[:1].upper() + palavra[1:])
+
+        if len(resultado) >= limite:
+            break
+
+    return resultado
+
+
 def _limpar_rotulo(rotulo):
     # Vírgula separa tags no app: "Robert Downey, Jr." viraria duas.
     return re.sub(r"\s*,\s*", " ", rotulo or "").strip()
@@ -1210,7 +1266,7 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
     dados = {
         "titulo": candidato.get("titulo", ""),
         "sinopse": "", "generos": [], "participantes": [],
-        "diretor": [], "estudio": [],
+        "diretor": [], "estudio": [], "palavras_chave": [],
         "capa_bytes": None, "capa_ext": ".jpg", "erros": [],
     }
 
@@ -1255,12 +1311,16 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
                 "estudio": ids_de_propriedades(
                     claims, props["estudio"], MAX_ESTUDIOS_AUTO + 2
                 ),
+                "palavras_chave": ids_de_propriedades(
+                    claims, props["palavras"], MAX_PALAVRAS_CHAVE_AUTO + 4
+                ),
             }
             limites = {
                 "generos": MAX_GENEROS_AUTO,
                 "participantes": MAX_PARTICIPANTES_AUTO,
                 "diretor": MAX_DIRETORES_AUTO,
                 "estudio": MAX_ESTUDIOS_AUTO,
+                "palavras_chave": MAX_PALAVRAS_CHAVE_AUTO,
             }
 
             todos = list(dict.fromkeys(i for lista in ids.values() for i in lista))
@@ -1272,7 +1332,7 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
                 for item_id in lista:
                     nome = _limpar_rotulo(rotulos.get(item_id, ""))
 
-                    if campo == "generos":
+                    if campo in ("generos", "palavras_chave"):
                         nome = nome[:1].upper() + nome[1:]
 
                     if nome and nome.casefold() not in {n.casefold() for n in nomes}:
@@ -1281,6 +1341,9 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
                 dados[campo] = nomes[:limites[campo]]
         except Exception as erro:
             dados["erros"].append(f"wikidata: {erro}")
+
+    dados["palavras_chave"] = limpar_palavras_chave(
+        dados["palavras_chave"], dados["generos"])
 
     capa_url = (
         candidato.get("capa_url")
@@ -1344,6 +1407,7 @@ CAMPOS_METADADOS = (
     ("participantes", "Participantes", MAX_PARTICIPANTES_AUTO),
     ("diretor", "Diretor / autor", MAX_DIRETORES_AUTO),
     ("estudio", "Estúdio / editora", MAX_ESTUDIOS_AUTO),
+    ("palavras_chave", "Palavras-chave", MAX_PALAVRAS_CHAVE_AUTO),
     ("capa", "Capa", None),
 )
 
@@ -1355,8 +1419,8 @@ class ErroFonte(Exception):
 def _dados_vazios(titulo=""):
     return {
         "titulo": titulo, "sinopse": "", "generos": [], "participantes": [],
-        "diretor": [], "estudio": [], "capa_bytes": None, "capa_ext": ".jpg",
-        "erros": [],
+        "diretor": [], "estudio": [], "palavras_chave": [],
+        "capa_bytes": None, "capa_ext": ".jpg", "erros": [],
     }
 
 
@@ -1439,7 +1503,7 @@ def _buscar_tmdb(nome, tipo, chaves):
 def _detalhar_tmdb(cand, tipo, chaves):
     d = baixar_json(_tmdb_url(
         f"/{cand['media_type']}/{cand['id']}", chaves,
-        append_to_response="credits"
+        append_to_response="credits,keywords"
     ))
     dados = _dados_vazios(cand["titulo"])
     dados["sinopse"] = (d.get("overview") or "").strip()
@@ -1461,6 +1525,11 @@ def _detalhar_tmdb(cand, tipo, chaves):
         _limpar_rotulo(p["name"]) for p in d.get("production_companies", [])
         if p.get("name")
     ]
+    palavras = d.get("keywords") or {}
+    dados["palavras_chave"] = limpar_palavras_chave(
+        [k.get("name", "") for k in
+         (palavras.get("keywords") or palavras.get("results") or [])],
+        dados["generos"])
     _baixar_capa(cand.get("capa_url"), dados)
     return dados
 
@@ -1470,7 +1539,7 @@ def _buscar_openlibrary(nome, tipo, chaves):
     url = API_OPENLIBRARY + "/search.json?" + urllib.parse.urlencode({
         "q": base or nome, "limit": 6,
         "fields": "key,title,author_name,first_publish_year,cover_i,"
-                  "subject,publisher",
+                  "subject,publisher,place,time,person",
     })
     resultado = []
 
@@ -1484,6 +1553,8 @@ def _buscar_openlibrary(nome, tipo, chaves):
             "autores": doc.get("author_name", []),
             "assuntos": doc.get("subject", []),
             "editoras": doc.get("publisher", []),
+            "lugares": doc.get("place", []),
+            "epocas": doc.get("time", []),
             "pontos": 1.0,
         })
 
@@ -1507,6 +1578,10 @@ def _detalhar_openlibrary(cand, tipo, chaves):
     dados["generos"] = [_limpar_rotulo(s) for s in cand.get("assuntos", [])[:8]]
     dados["diretor"] = [_limpar_rotulo(a) for a in cand.get("autores", [])]
     dados["estudio"] = [_limpar_rotulo(e) for e in cand.get("editoras", [])[:3]]
+    dados["palavras_chave"] = limpar_palavras_chave(
+        cand.get("lugares", [])[:3] + cand.get("epocas", [])[:2]
+        + cand.get("assuntos", [])[8:20],
+        dados["generos"])
     _baixar_capa(cand.get("capa_url"), dados)
     return dados
 
@@ -9081,7 +9156,8 @@ class JanelaCadastro(tk.Toplevel):
             linha_auto,
             text=(
                 "Busca sinopse, capa, gêneros, participantes (máx. "
-                f"{MAX_PARTICIPANTES_AUTO}), diretor e estúdio. Você revisa "
+                f"{MAX_PARTICIPANTES_AUTO}), diretor, estúdio e palavras-chave. "
+                "Você revisa "
                 "antes: nada é sobrescrito sem confirmação."
             ),
             foreground="gray", wraplength=px(480), justify="left"
@@ -9988,6 +10064,7 @@ class JanelaCadastro(tk.Toplevel):
             "participantes": self.var_participantes.get().strip(),
             "diretor": self.var_diretor.get().strip(),
             "estudio": self.var_estudio.get().strip(),
+            "palavras_chave": self.var_palavras.get().strip(),
             "capa": self.capa_selecionada or "",
         }
 
@@ -10040,6 +10117,8 @@ class JanelaCadastro(tk.Toplevel):
              MAX_PARTICIPANTES_AUTO),
             ("diretor", self.var_diretor, "diretor", MAX_DIRETORES_AUTO),
             ("estudio", self.var_estudio, "estúdio", MAX_ESTUDIOS_AUTO),
+            ("palavras_chave", self.var_palavras, "palavras-chave",
+             MAX_PALAVRAS_CHAVE_AUTO),
         ):
             if campos.get(campo) and dados.get(campo):
                 variavel.set(", ".join(dados[campo][:limite]))
