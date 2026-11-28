@@ -41,7 +41,8 @@ Dependência opcional para capas:
 TMDB: o .exe gerado pelo GitHub já vem com a chave (injetada no build a
 partir dos secrets do repositório, nunca gravada no código). Rodando o .py,
 defina a variável de ambiente TMDB_API_KEY ou informe a chave em
-«Pesquisar metadados → Chave do TMDB», que também sobrescreve a embutida. Backups ficam em «backups/», ao lado do
+«Dados → 🔑 Chave do TMDB» (ou no aviso da pesquisa), que também
+sobrescreve a embutida. Backups ficam em «backups/», ao lado do
 banco. Arquivos de mídia nunca são movidos, renomeados nem apagados.
 
 Execução:
@@ -49,6 +50,7 @@ Execução:
 """
 
 import base64
+import webbrowser
 import os
 import sys
 import math
@@ -280,6 +282,8 @@ PREF_BACKUP_RETENCAO = "backup_retencao"
 PREF_BACKUP_INTERVALO = "backup_intervalo_horas"
 PREF_BACKUP_ULTIMO_AUTO = "backup_ultimo_auto"
 PREF_TMDB_CHAVE = "tmdb_api_key"
+PREF_TMDB_AVISO_DISPENSADO = "tmdb_aviso_dispensado"
+URL_CHAVE_TMDB = "https://www.themoviedb.org/settings/api"
 
 
 # ---------- Utilitários ----------
@@ -1398,7 +1402,7 @@ FONTE_TMDB = "tmdb"
 FONTE_OPENLIBRARY = "openlibrary"
 FONTES_METADADOS = (
     (FONTE_WIKIPEDIA, "Wikipédia / Wikidata"),
-    (FONTE_TMDB, "TMDB (filmes e séries) — requer chave"),
+    (FONTE_TMDB, "TMDB (filmes, séries e animes)"),
     (FONTE_OPENLIBRARY, "Open Library (livros)"),
 )
 API_TMDB = "https://api.themoviedb.org/3"
@@ -1471,8 +1475,7 @@ def _tmdb_url(caminho, chaves, **params):
 
     if not chave:
         raise ErroFonte(
-            "TMDB: informe sua chave de API (grátis em themoviedb.org) ou "
-            "defina a variável TMDB_API_KEY."
+            "TMDB: falta a chave (Dados → 🔑 Chave do TMDB)."
         )
 
     params.update(api_key=chave, language="pt-BR")
@@ -1621,6 +1624,31 @@ def chaves_de_api(db=None):
         chave = chave_tmdb_embutida()
 
     return {FONTE_TMDB: chave} if chave else {}
+
+
+def origem_chave_tmdb(db=None):
+    """De onde vem a chave em uso: 'ambiente', 'salva', 'embutida' ou ''."""
+    if os.environ.get("TMDB_API_KEY", "").strip():
+        return "ambiente"
+
+    if db is not None and (db.obter_preferencia(PREF_TMDB_CHAVE, "") or "").strip():
+        return "salva"
+
+    return "embutida" if chave_tmdb_embutida() else ""
+
+
+def testar_chave_tmdb(chave):
+    """(ok, mensagem). Faz uma consulta leve ao TMDB com a chave."""
+    try:
+        baixar_json(_tmdb_url("/configuration", {FONTE_TMDB: chave}))
+        return True, "chave funcionando"
+    except urllib.error.HTTPError as erro:
+        if erro.code in (401, 403):
+            return False, "o TMDB recusou esta chave (confira se é a v3)"
+
+        return False, mensagem_de_erro(erro)
+    except Exception as erro:
+        return False, mensagem_de_erro(erro)
 
 
 def buscar_em_fontes(nome, tipo, fontes, chaves=None, cancelamento=None):
@@ -6548,6 +6576,144 @@ class JanelaRevisaoMetadados(tk.Toplevel):
             callback()
 
 
+COR_AVISO_CHAVE_FUNDO = "#1d1606"
+COR_AVISO_CHAVE_BORDA = "#6b4a00"
+COR_OK_CHAVE = "#46d369"
+COR_FALTA_CHAVE = "#f5a623"
+ROTULOS_ORIGEM_TMDB = {
+    "ambiente": "usando a variável de ambiente TMDB_API_KEY",
+    "salva": "chave salva neste PC",
+    "embutida": "usando a chave que já vem no programa",
+    "": "nenhuma chave neste PC",
+}
+
+
+class PainelChaveTmdb(tk.Frame):
+    """
+    Campo da chave do TMDB com «Salvar e testar» e «Pegar chave grátis».
+    O teste roda em thread; ao_mudar() é chamado depois de salvar/remover.
+    extras: lista de (texto, comando) para botões a mais à direita.
+    """
+
+    def __init__(self, master, db, ao_mudar=None, fundo=FUNDO_CARD,
+                 remover=False, extras=()):
+        super().__init__(master, bg=fundo)
+        self.db, self.ao_mudar = db, ao_mudar
+        self._fila = queue.Queue()
+        self.var_chave = tk.StringVar()
+        entrada = ttk.Entry(self, textvariable=self.var_chave,
+                            style="Escuro.TEntry", font=("Consolas", 10))
+        entrada.pack(fill="x", pady=(6, 6))
+        entrada.bind("<Return>", lambda e: self._salvar())
+        self.entrada = entrada
+        botoes = tk.Frame(self, bg=fundo)
+        botoes.pack(fill="x")
+        self.btn_salvar = ttk.Button(
+            botoes, text="Salvar e testar", style="Destaque.TButton",
+            command=self._salvar)
+        self.btn_salvar.pack(side="left")
+
+        if remover:
+            ttk.Button(botoes, text="Remover", style="Escuro.TButton",
+                       command=self._remover).pack(side="left", padx=(6, 0))
+
+        for texto, comando in extras:
+            ttk.Button(botoes, text=texto, style="Escuro.TButton",
+                       command=comando).pack(side="left", padx=(6, 0))
+
+        ttk.Button(botoes, text="Pegar chave grátis ↗", style="Escuro.TButton",
+                   command=lambda: webbrowser.open(URL_CHAVE_TMDB)
+                   ).pack(side="left", padx=(6, 0))
+        self.var_status = tk.StringVar()
+        self.lbl_status = tk.Label(self, textvariable=self.var_status,
+                                   bg=fundo, anchor="w", justify="left")
+        self.lbl_status.pack(fill="x", pady=(6, 0))
+        self.mostrar_situacao()
+
+    def mostrar_situacao(self, texto=None, ok=None):
+        origem = origem_chave_tmdb(self.db)
+
+        if texto is None:
+            texto, ok = ROTULOS_ORIGEM_TMDB[origem], bool(origem)
+
+        self.var_status.set("● " + texto)
+        self.lbl_status.configure(fg=COR_OK_CHAVE if ok else COR_FALTA_CHAVE)
+
+    def _salvar(self):
+        chave = self.var_chave.get().strip()
+
+        if not chave:
+            self._remover()
+            return
+
+        self.btn_salvar.configure(state="disabled")
+        self.var_status.set("● testando...")
+        self.lbl_status.configure(fg=COR_APAGADA)
+        threading.Thread(
+            target=lambda: self._fila.put(testar_chave_tmdb(chave)),
+            daemon=True).start()
+        self._esperar(chave)
+
+    def _esperar(self, chave):
+        if not widget_existe(self):
+            return
+
+        try:
+            ok, msg = self._fila.get_nowait()
+        except queue.Empty:
+            self.after(150, lambda: self._esperar(chave))
+            return
+
+        self.btn_salvar.configure(state="normal")
+
+        if not ok:
+            self.mostrar_situacao(msg, False)
+            return
+
+        self.db.definir_preferencia(PREF_TMDB_CHAVE, chave)
+        self.var_chave.set("")
+        self.mostrar_situacao("chave salva neste PC e funcionando", True)
+
+        if self.ao_mudar:
+            self.ao_mudar()
+
+    def _remover(self):
+        self.db.definir_preferencia(PREF_TMDB_CHAVE, "")
+        self.var_chave.set("")
+        self.mostrar_situacao()
+
+        if self.ao_mudar:
+            self.ao_mudar()
+
+
+class JanelaChaveTmdb(tk.Toplevel):
+    """Menu Dados → Chave do TMDB: ver de onde vem a chave e trocar."""
+
+    def __init__(self, master, db):
+        super().__init__(master)
+        configurar_tema_escuro(self)
+        self.configure(bg=FUNDO_CARD)
+        self.title("Chave do TMDB")
+        self.geometry(px_geo("560x260"))
+        self.minsize(px(460), px(230))
+        self.transient(master)
+        corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
+        corpo.pack(fill="both", expand=True)
+        ttk.Label(corpo, text="🔑 Chave do TMDB",
+                  style="EscuroTitulo.TLabel").pack(anchor="w")
+        ttk.Label(
+            corpo, style="EscuroCinza.TLabel", wraplength=px(520),
+            text="Com ela vêm diretor, estúdio e elenco (bom para animes). "
+                 "Cole uma vez e fica salva no catálogo deste PC. "
+                 "Vazio + Salvar volta para a chave que já vem no programa."
+        ).pack(anchor="w")
+        self.painel = PainelChaveTmdb(corpo, db, remover=True)
+        self.painel.pack(fill="x", pady=(4, 0))
+        ttk.Button(corpo, text="Fechar", style="Escuro.TButton",
+                   command=self.destroy).pack(anchor="e", side="bottom")
+        self.painel.entrada.focus_set()
+
+
 class JanelaPesquisaMetadados(tk.Toplevel):
     """
     Pesquisa em várias fontes ao mesmo tempo (thread + fila), lista os
@@ -6615,10 +6781,11 @@ class JanelaPesquisaMetadados(tk.Toplevel):
                 fontes, text=rotulo, variable=var, style="Escuro.TCheckbutton"
             ).pack(side="left", padx=(10, 0))
 
-        ttk.Button(
-            fontes, text="Chave do TMDB...", style="Escuro.TButton",
-            command=self._definir_chave
-        ).pack(side="right")
+        self.aviso_chave = None
+
+        if not chaves_de_api(db) and not db.obter_preferencia(
+                PREF_TMDB_AVISO_DISPENSADO, ""):
+            self._mostrar_aviso_chave(corpo, antes=fontes)
 
         self.var_status = tk.StringVar(
             value="Digite o nome e clique em Pesquisar."
@@ -6669,22 +6836,42 @@ class JanelaPesquisaMetadados(tk.Toplevel):
         ).pack(side="left")
         entrada.focus_set()
 
-    def _definir_chave(self):
-        atual = self.db.obter_preferencia(PREF_TMDB_CHAVE, "") or ""
-        nova = simpledialog.askstring(
-            "Chave de API do TMDB",
-            "Cole sua chave de API v3 do TMDB (themoviedb.org → Configurações "
-            "→ API).\nFica salva em texto simples no banco local; a variável "
-            "de ambiente TMDB_API_KEY tem prioridade.\nVazio = usar a chave "
-            "que já vem no programa (quando houver).",
-            initialvalue=atual, parent=self
-        )
+    def _mostrar_aviso_chave(self, corpo, antes):
+        """Pede a chave uma única vez, quando falta (rodando pelo .py)."""
+        caixa = tk.Frame(corpo, bg=COR_AVISO_CHAVE_FUNDO,
+                         highlightthickness=1,
+                         highlightbackground=COR_AVISO_CHAVE_BORDA,
+                         padx=10, pady=8)
+        caixa.pack(fill="x", pady=(8, 0), before=antes)
+        tk.Label(caixa, text="🔑 Falta a chave do TMDB",
+                 bg=COR_AVISO_CHAVE_FUNDO, fg=COR_ULTIMO_ARQUIVO,
+                 font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x")
+        tk.Label(
+            caixa, bg=COR_AVISO_CHAVE_FUNDO, fg=COR_APAGADA, anchor="w",
+            justify="left",
+            text="Com ela vêm diretor, estúdio e elenco (bom para animes). "
+                 "Só precisa colar uma vez."
+        ).pack(fill="x")
+        PainelChaveTmdb(
+            caixa, self.db, ao_mudar=self._chave_mudou,
+            fundo=COR_AVISO_CHAVE_FUNDO,
+            extras=(("Agora não", self._dispensar_aviso),)
+        ).pack(fill="x")
+        self.aviso_chave = caixa
 
-        if nova is None:
-            return
+    def _dispensar_aviso(self):
+        self.db.definir_preferencia(PREF_TMDB_AVISO_DISPENSADO, "1")
 
-        self.db.definir_preferencia(PREF_TMDB_CHAVE, nova.strip())
-        self.vars_fontes[FONTE_TMDB].set(bool(chaves_de_api(self.db)))
+        if self.aviso_chave is not None:
+            self.aviso_chave.destroy()
+            self.aviso_chave = None
+
+    def _chave_mudou(self):
+        tem = bool(chaves_de_api(self.db))
+        self.vars_fontes[FONTE_TMDB].set(tem)
+
+        if tem and self.aviso_chave is not None:
+            self.after(1500, self._dispensar_aviso)
 
     def _pesquisar(self):
         nome = self.var_nome.get().strip()
@@ -12687,6 +12874,8 @@ class App:
                          command=self.abrir_lixeira)
         menu.add_command(label="🎞 Animações…",
                          command=self.abrir_config_animacoes)
+        menu.add_command(label="🔑 Chave do TMDB…",
+                         command=self.abrir_chave_tmdb)
 
         try:
             menu.tk_popup(
@@ -12694,6 +12883,16 @@ class App:
                 self.btn_dados.winfo_rooty() + self.btn_dados.winfo_height())
         finally:
             menu.grab_release()
+
+    def abrir_chave_tmdb(self):
+        janela = getattr(self, "_janela_chave_tmdb", None)
+
+        if janela is not None and widget_existe(janela):
+            janela.lift()
+            janela.focus_force()
+            return
+
+        self._janela_chave_tmdb = JanelaChaveTmdb(self.root, self.db)
 
     def abrir_config_animacoes(self):
         janela = getattr(self, "_janela_animacoes", None)

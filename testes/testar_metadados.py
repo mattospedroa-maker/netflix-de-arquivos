@@ -50,6 +50,11 @@ fontes = [na.FONTE_OPENLIBRARY]
 chaves = na.chaves_de_api()
 if chaves:
     fontes.append(na.FONTE_TMDB)
+    print("Teste da chave do TMDB:", na.testar_chave_tmdb(chaves[na.FONTE_TMDB]))
+    cands, _ = na.buscar_em_fontes("Frieren", "", [na.FONTE_TMDB], chaves)
+    if cands:
+        d = na._FONTES_IMPL[na.FONTE_TMDB][1](cands[0], "", chaves)
+        print(f"- Frieren [tmdb] diretor={d['diretor']} estúdio={d['estudio'][:3]} elenco={d['participantes'][:3]}")
 else:
     print("(sem TMDB_API_KEY: TMDB não testado)")
 
