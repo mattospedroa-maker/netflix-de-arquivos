@@ -15,7 +15,7 @@ jobs:
       - run: pip install Pillow
       - name: Buscar metadados de títulos conhecidos
         env:
-          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
         run: python testes/testar_metadados.py
       - name: Diagnóstico de animes (informativo)
         continue-on-error: true

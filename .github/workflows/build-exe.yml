@@ -18,8 +18,12 @@ jobs:
           python-version: "3.12"
       - name: Instalar dependências
         run: pip install pyinstaller Pillow
+      - name: Embutir chave do TMDB (secret TMDB_KEY)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
+        run: python scripts/embutir_chave_tmdb.py
       - name: Gerar NetflixDeArquivos.exe
-        run: pyinstaller --onefile --windowed --name NetflixDeArquivos netflix_arquivos.py
+        run: pyinstaller --onefile --windowed --name NetflixDeArquivos --hidden-import _chave_tmdb_embutida netflix_arquivos.py
       - name: Publicar no link fixo (release "ultima")
         env:
           GH_TOKEN: ${{ github.token }}
