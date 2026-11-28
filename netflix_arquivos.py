@@ -38,15 +38,17 @@ Recursos:
 Dependência opcional para capas:
     pip install Pillow
 
-Configuração opcional (TMDB): defina a variável de ambiente TMDB_API_KEY
-ou informe a chave em «Pesquisar metadados → Chave do TMDB». Nenhuma
-chave vem embutida no programa. Backups ficam em «backups/», ao lado do
+TMDB: o .exe gerado pelo GitHub já vem com a chave (injetada no build a
+partir dos secrets do repositório, nunca gravada no código). Rodando o .py,
+defina a variável de ambiente TMDB_API_KEY ou informe a chave em
+«Pesquisar metadados → Chave do TMDB», que também sobrescreve a embutida. Backups ficam em «backups/», ao lado do
 banco. Arquivos de mídia nunca são movidos, renomeados nem apagados.
 
 Execução:
     python netflix_arquivos.py
 """
 
+import base64
 import os
 import sys
 import math
@@ -1384,9 +1386,11 @@ def mensagem_de_erro(erro):
 
 # ---------- Metadados de várias fontes ----------
 # Cada fonte tem duas funções: buscar (candidatos) e detalhar (dados).
-# Chaves de API NUNCA ficam no código: TMDB lê a variável de ambiente
-# TMDB_API_KEY ou a chave que o usuário informa na janela de pesquisa
-# (guardada no banco local, em texto simples). Sem chave a fonte é
+# Chaves de API NUNCA ficam no código. Ordem do TMDB: variável de ambiente
+# TMDB_API_KEY, depois a chave que o usuário informa na janela de pesquisa
+# (guardada no banco local, em texto simples) e, por último, a chave
+# embutida pelo build do .exe (módulo _chave_tmdb_embutida, gerado no
+# GitHub Actions a partir do secret TMDB_API_KEY). Sem chave a fonte é
 # apenas ignorada, com aviso.
 
 FONTE_WIKIPEDIA = "wikipedia"
@@ -1593,12 +1597,28 @@ _FONTES_IMPL = {
 }
 
 
+def chave_tmdb_embutida():
+    """Chave colocada no .exe pelo build; vazio quando roda pelo .py."""
+    try:
+        import _chave_tmdb_embutida as m
+        dados = base64.b64decode(m.DADOS)
+        mascara = m.MASCARA.encode("ascii")
+        return bytes(
+            b ^ mascara[i % len(mascara)] for i, b in enumerate(dados)
+        ).decode("utf-8").strip()
+    except Exception:
+        return ""
+
+
 def chaves_de_api(db=None):
-    """Chaves disponíveis: variável de ambiente ou preferência do usuário."""
+    """Chaves disponíveis: ambiente, preferência do usuário ou embutida."""
     chave = os.environ.get("TMDB_API_KEY", "").strip()
 
     if not chave and db is not None:
         chave = (db.obter_preferencia(PREF_TMDB_CHAVE, "") or "").strip()
+
+    if not chave:
+        chave = chave_tmdb_embutida()
 
     return {FONTE_TMDB: chave} if chave else {}
 
@@ -6655,7 +6675,8 @@ class JanelaPesquisaMetadados(tk.Toplevel):
             "Chave de API do TMDB",
             "Cole sua chave de API v3 do TMDB (themoviedb.org → Configurações "
             "→ API).\nFica salva em texto simples no banco local; a variável "
-            "de ambiente TMDB_API_KEY tem prioridade.\nVazio = remover.",
+            "de ambiente TMDB_API_KEY tem prioridade.\nVazio = usar a chave "
+            "que já vem no programa (quando houver).",
             initialvalue=atual, parent=self
         )
 
@@ -6663,7 +6684,7 @@ class JanelaPesquisaMetadados(tk.Toplevel):
             return
 
         self.db.definir_preferencia(PREF_TMDB_CHAVE, nova.strip())
-        self.vars_fontes[FONTE_TMDB].set(bool(nova.strip()))
+        self.vars_fontes[FONTE_TMDB].set(bool(chaves_de_api(self.db)))
 
     def _pesquisar(self):
         nome = self.var_nome.get().strip()
