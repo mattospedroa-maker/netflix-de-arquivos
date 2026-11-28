@@ -888,7 +888,7 @@ TIPOS_CONHECIDOS = {
     "filme": ("filme", "longa", "cinema"),
     "serie": ("serie", "televisao", "minisserie", "telenovela"),
     "desenho": ("desenho", "animacao", "animado", "animada"),
-    "anime": ("anime", "animacao", "japones", "japonesa"),
+    "anime": ("anime", "animacao"),
     "documentario": ("documentario",),
     "novela": ("novela", "telenovela"),
     "livro": ("livro", "romance", "obra", "conto", "literario"),
@@ -958,16 +958,36 @@ def separar_ano(nome):
     return nome, None
 
 
-def analisar_tipo(tipo):
-    """-> (perfil, palavras que devem aparecer na descrição da página)."""
-    palavras = re.findall(r"\w+", normalizar_texto(tipo))
+def chaves_do_tipo(tipo):
+    """'Série de anime' -> ['serie', 'anime'] (tipos conhecidos citados)."""
     chaves = []
 
-    for palavra in palavras:
+    for palavra in re.findall(r"\w+", normalizar_texto(tipo)):
         chave = ALIAS_TIPO.get(palavra, palavra)
 
         if chave in TIPOS_CONHECIDOS and chave not in chaves:
             chaves.append(chave)
+
+    return chaves
+
+
+def eh_tipo_anime(tipo):
+    return "anime" in chaves_do_tipo(tipo)
+
+
+# Tipos de filme/TV: neles, a página de um mangá ou livro de mesmo nome
+# não serve (não tem diretor nem elenco).
+TIPOS_AUDIOVISUAIS = {"filme", "serie", "desenho", "anime", "documentario",
+                      "novela"}
+TERMOS_OBRA_ESCRITA = ("manga", "light novel", "livro", "personagem",
+                       "quadrinhos", "webtoon")
+TERMOS_OBRA_FILMADA = ("anime", "filme", "televisao", "animacao", "longa")
+
+
+def analisar_tipo(tipo):
+    """-> (perfil, palavras que devem aparecer na descrição da página)."""
+    palavras = re.findall(r"\w+", normalizar_texto(tipo))
+    chaves = chaves_do_tipo(tipo)
 
     if not chaves:
         return "audiovisual", {p for p in palavras if len(p) > 3}
@@ -1049,6 +1069,17 @@ def pontuar_candidato(candidato, nome, tipo, ano):
 
         if any(_contem_termo(texto, palavras, t) for t in termos):
             pontos += 3
+
+        # Buscando anime/série/filme, a página do mangá ou do livro
+        # («Death Note: série de mangá») não tem diretor nem elenco.
+        if (
+            TIPOS_AUDIOVISUAIS & set(chaves_do_tipo(tipo))
+            and any(_contem_termo(texto, palavras, t)
+                    for t in TERMOS_OBRA_ESCRITA)
+            and not any(_contem_termo(texto, palavras, t)
+                        for t in TERMOS_OBRA_FILMADA)
+        ):
+            pontos -= 4
 
     if ano and str(ano) in texto:
         pontos += 2
@@ -1364,13 +1395,16 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
     return dados
 
 
-def trabalho_coleta(fila, candidato, tipo, somente_sinopse=False):
+def trabalho_coleta(fila, candidato, tipo, somente_sinopse=False,
+                    chaves=None):
     """Roda numa thread: nunca mexe no Tk, só escreve na fila."""
     try:
-        fila.put((
-            "dados",
-            coletar_dados_candidato(candidato, tipo, somente_sinopse)
-        ))
+        if candidato.get("fonte") in (None, FONTE_WIKIPEDIA):
+            dados = coletar_dados_candidato(candidato, tipo, somente_sinopse)
+        else:
+            dados = detalhar_candidato(candidato, tipo, chaves)
+
+        fila.put(("dados", dados))
     except Exception as erro:
         fila.put(("erro", erro))
 
@@ -1471,7 +1505,8 @@ def _tmdb_url(caminho, chaves, **params):
             "defina a variável TMDB_API_KEY."
         )
 
-    params.update(api_key=chave, language="pt-BR")
+    params["api_key"] = chave
+    params.setdefault("language", "pt-BR")
     return f"{API_TMDB}{caminho}?" + urllib.parse.urlencode(params)
 
 
@@ -1491,6 +1526,11 @@ def _buscar_tmdb(nome, tipo, chaves):
             "fonte": FONTE_TMDB, "id": r["id"],
             "media_type": r["media_type"],
             "titulo": r.get("title") or r.get("name") or "",
+            "titulo_original": r.get("original_title")
+            or r.get("original_name") or "",
+            "idioma": r.get("original_language") or "",
+            "generos_ids": r.get("genre_ids") or [],
+            "indice": len(resultado) + 1,
             "ano": _ano_de(data), "descricao": (r.get("overview") or "")[:160],
             "capa_url": (IMG_TMDB + r["poster_path"]) if r.get("poster_path")
             else None,
@@ -1500,23 +1540,109 @@ def _buscar_tmdb(nome, tipo, chaves):
     return resultado[:8]
 
 
+GENERO_ANIMACAO_TMDB = 16
+
+
+def eh_anime_tmdb(cand):
+    """Resultado do TMDB que é animação japonesa."""
+    return (
+        cand.get("fonte") == FONTE_TMDB and cand.get("idioma") == "ja"
+        and GENERO_ANIMACAO_TMDB in (cand.get("generos_ids") or [])
+    )
+
+
+def pontuar_tmdb(cand, nome, tipo, ano):
+    """Mesma régua de pontuar_candidato, para resultados do TMDB."""
+    alvo = normalizar_texto(nome)
+    titulos = [normalizar_texto(cand.get("titulo", "")),
+               normalizar_texto(cand.get("titulo_original", ""))]
+    pontos = 1.0  # é sempre um filme ou série de verdade
+
+    if alvo and alvo in titulos:
+        pontos += 2
+    elif alvo and any(alvo in t for t in titulos if t):
+        pontos += 1
+
+    if ano and cand.get("ano") == ano:
+        pontos += 2
+
+    chaves = chaves_do_tipo(tipo)
+
+    if "anime" in chaves:
+        pontos += 3 if eh_anime_tmdb(cand) else -2
+    elif {"serie", "novela"} & set(chaves):
+        pontos += 1 if cand.get("media_type") == "tv" else 0
+    elif "filme" in chaves:
+        pontos += 1 if cand.get("media_type") == "movie" else 0
+
+    return pontos - 0.1 * (cand.get("indice", 1) - 1)
+
+
+def buscar_tmdb_pontuado(nome, tipo, chaves):
+    """Candidatos do TMDB já pontuados, do mais provável ao menos provável."""
+    base, ano = separar_ano(nome)
+    candidatos = _buscar_tmdb(nome, tipo, chaves)
+
+    for cand in candidatos:
+        cand["pontos"] = pontuar_tmdb(cand, base or nome, tipo, ano)
+
+    return sorted(candidatos, key=lambda c: -c["pontos"])[:5]
+
+
+def _diretores_tmdb(creditos):
+    """
+    Diretores. Em séries (aggregate_credits) cada pessoa tem vários
+    trabalhos: «Series Director» vem primeiro, depois quem dirigiu mais
+    episódios.
+    """
+    achados = []
+
+    for p in creditos.get("crew", []):
+        if not p.get("name"):
+            continue
+
+        if "jobs" in p:
+            trabalhos = {j.get("job"): j.get("episode_count") or 0
+                         for j in p.get("jobs") or []}
+            if "Series Director" in trabalhos:
+                achados.append((0, -trabalhos["Series Director"], p["name"]))
+            elif "Director" in trabalhos:
+                achados.append((1, -trabalhos["Director"], p["name"]))
+        elif p.get("job") == "Director":
+            achados.append((0, 0, p["name"]))
+
+    achados.sort(key=lambda a: a[:2])
+    return [_limpar_rotulo(nome) for _, _, nome in achados]
+
+
 def _detalhar_tmdb(cand, tipo, chaves):
+    caminho = f"/{cand['media_type']}/{cand['id']}"
+    eh_serie = cand["media_type"] == "tv"
     d = baixar_json(_tmdb_url(
-        f"/{cand['media_type']}/{cand['id']}", chaves,
-        append_to_response="credits,keywords"
+        caminho, chaves,
+        append_to_response=("aggregate_credits,keywords" if eh_serie
+                            else "credits,keywords")
     ))
     dados = _dados_vazios(cand["titulo"])
     dados["sinopse"] = (d.get("overview") or "").strip()
+
+    if not dados["sinopse"]:
+        # Muito anime não tem sinopse em português no TMDB: usa a inglesa.
+        try:
+            dados["sinopse"] = (baixar_json(_tmdb_url(
+                caminho, chaves, language="en-US")).get("overview") or ""
+            ).strip()
+        except Exception as erro:
+            dados["erros"].append(f"sinopse: {erro}")
+
     dados["generos"] = [g["name"] for g in d.get("genres", []) if g.get("name")]
-    creditos = d.get("credits") or {}
+    creditos = d.get("aggregate_credits") or d.get("credits") or {}
+    elenco = sorted(creditos.get("cast", []),
+                    key=lambda p: p.get("order", 999))
     dados["participantes"] = [
-        _limpar_rotulo(p["name"]) for p in creditos.get("cast", [])[:10]
-        if p.get("name")
+        _limpar_rotulo(p["name"]) for p in elenco[:10] if p.get("name")
     ]
-    diretores = [
-        _limpar_rotulo(p["name"]) for p in creditos.get("crew", [])
-        if p.get("job") == "Director" and p.get("name")
-    ] or [
+    diretores = _diretores_tmdb(creditos) or [
         _limpar_rotulo(p["name"]) for p in d.get("created_by", [])
         if p.get("name")
     ]
@@ -5727,6 +5853,10 @@ def titulo_de_nome(nome, eh_arquivo=True):
     return (f"{texto} ({ano})" if ano else texto), autor
 
 
+# «[Grupo] Nome - 012 [1080p].mkv»: jeito típico de nomear episódio de anime.
+_NOME_FANSUB = re.compile(r"^\[(?!\d{4}\])[^\]]+\].*?\s-\s\d{2,4}(?:v\d)?\b")
+
+
 def tipo_sugerido_para(arquivos):
     """Tipo do item pelo conteúdo: vídeos, áudios ou documentos."""
     contagem = {}
@@ -5741,6 +5871,12 @@ def tipo_sugerido_para(arquivos):
     quantos = contagem[principal]
 
     if principal == "Vídeos":
+        fansub = sum(1 for a in arquivos if a["categoria"] == "Vídeos"
+                     and _NOME_FANSUB.search(a["nome"]))
+
+        if fansub and fansub >= quantos / 2:
+            return "Anime"
+
         em_temporada = any(
             detectar_temporada_pasta(parte) is not None
             for a in arquivos for parte in (a["pasta_rel"] or "").split("/")
@@ -6119,7 +6255,9 @@ def buscar_opcoes_item(plano, chaves=None, cancelamento=None):
     autor = normalizar_texto(plano.get("autor", ""))
 
     for cand in candidatos:
-        if cand.get("fonte") != FONTE_WIKIPEDIA:
+        if cand.get("fonte") == FONTE_TMDB:
+            cand["pontos"] = pontuar_tmdb(cand, base, tipo, ano)
+        elif cand.get("fonte") != FONTE_WIKIPEDIA:
             # Outras fontes não pontuam: usa a mesma régua do título.
             cand["pontos"] = pontuar_candidato(
                 dict(cand, descricao=f"{cand.get('descricao', '')} {tipo}"),
@@ -6815,6 +6953,12 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             return
 
         capa = ""
+        tipo_item = plano["tipo"]
+
+        # O TMDB diz que é animação japonesa: cadastra como Anime.
+        if dados and tipo_item in ("Série", "Filme") and eh_anime_tmdb(
+                self._opcoes[self._escolha]):
+            tipo_item = "Anime"
 
         if dados and dados.get("capa_bytes"):
             try:
@@ -6831,13 +6975,13 @@ class JanelaImportarBiblioteca(tk.Toplevel):
                 junta("generos", MAX_GENEROS_AUTO),
                 participantes=junta("participantes", MAX_PARTICIPANTES_AUTO),
                 sinopse=(dados or {}).get("sinopse", ""),
-                tipo=plano["tipo"],
+                tipo=tipo_item,
                 diretor=junta("diretor", MAX_DIRETORES_AUTO) or plano["autor"],
                 estudio=junta("estudio", MAX_ESTUDIOS_AUTO),
             )
 
             self._catalogo.registrar(
-                item_id, nome, plano["tipo"], plano["caminhos"])
+                item_id, nome, tipo_item, plano["caminhos"])
 
             if revisar:
                 self.db.adicionar_item_colecao(self._colecao_revisar_id(), item_id)
@@ -11345,9 +11489,23 @@ class JanelaCadastro(tk.Toplevel):
         self._definir_ocupado(True, "Buscando...")
         fila = self._fila_auto
 
+        chaves = chaves_de_api(self.db) if eh_tipo_anime(tipo) else {}
+        self._chaves_auto = chaves
+
         def tarefa():
             try:
-                candidatos = buscar_candidatos(nome, tipo)
+                candidatos = []
+
+                # Anime: o TMDB tem a série com diretor e dubladores; a
+                # Wikipédia quase sempre devolve a página do mangá.
+                if chaves.get(FONTE_TMDB):
+                    try:
+                        candidatos = buscar_tmdb_pontuado(nome, tipo, chaves)
+                    except Exception:
+                        candidatos = []
+
+                if not candidatos:
+                    candidatos = buscar_candidatos(nome, tipo)
 
                 if not candidatos:
                     fila.put(("vazio", None))
@@ -11367,7 +11525,7 @@ class JanelaCadastro(tk.Toplevel):
                 fila.put(("erro", erro))
                 return
 
-            trabalho_coleta(fila, escolhido, tipo, somente_sinopse)
+            trabalho_coleta(fila, escolhido, tipo, somente_sinopse, chaves)
 
         threading.Thread(target=tarefa, daemon=True).start()
         self._agendar_verificacao_auto()
@@ -11435,9 +11593,10 @@ class JanelaCadastro(tk.Toplevel):
         lista.pack(fill="both", expand=True, padx=10, pady=4)
 
         for cand in candidatos:
+            ano = f" ({cand['ano']})" if cand.get("ano") else ""
             lista.insert(
                 tk.END,
-                f"{cand['titulo']} — {cand['descricao'] or 'sem descrição'}"
+                f"{cand['titulo']}{ano} — {cand['descricao'] or 'sem descrição'}"
             )
 
         lista.selection_set(0)
@@ -11477,7 +11636,7 @@ class JanelaCadastro(tk.Toplevel):
             target=trabalho_coleta,
             args=(
                 self._fila_auto, escolhido, self.var_tipo.get().strip(),
-                self._somente_sinopse
+                self._somente_sinopse, getattr(self, "_chaves_auto", {})
             ),
             daemon=True
         ).start()

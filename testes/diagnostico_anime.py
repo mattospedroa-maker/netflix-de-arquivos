@@ -14,3 +14,22 @@ for nome in ["Naruto", "Death Note", "One Piece", "Attack on Titan", "Shingeki n
         print(f"\n## {nome} [{tipo or 'sem tipo'}] -> auto: {esc['titulo'] if esc else None}")
         for c in cands:
             print(f"   {c['pontos']:5.1f}  {c['titulo']!r:45} {c['descricao']!r}")
+
+
+# TMDB (opção escolhida para animes): só roda se houver chave.
+chaves = na.chaves_de_api()
+if not chaves:
+    print("\n(TMDB: sem chave no ambiente, pulando)")
+else:
+    for nome in ["Death Note", "Fullmetal Alchemist", "Shingeki no Kyojin", "Naruto", "Frieren"]:
+        try:
+            cands = na.buscar_tmdb_pontuado(nome, "Anime", chaves)
+            esc = na.escolher_automatico(cands) or (cands[0] if cands else None)
+            print(f"\n## TMDB {nome} -> {esc and (esc['titulo'], esc['ano'], esc['media_type'])}")
+            for c in cands:
+                print(f"   {c['pontos']:5.1f}  {c['titulo']!r:40} {c['ano']} {c['media_type']} anime={na.eh_anime_tmdb(c)}")
+            if esc:
+                d = na.detalhar_candidato(esc, "Anime", chaves)
+                print("   diretor:", d["diretor"][:3], "| elenco:", d["participantes"][:4], "| estúdio:", d["estudio"][:2], "| sinopse:", bool(d["sinopse"]))
+        except Exception as e:
+            print("TMDB", nome, "ERRO", e)
