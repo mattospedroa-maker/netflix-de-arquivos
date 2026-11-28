@@ -1390,7 +1390,7 @@ def mensagem_de_erro(erro):
 # TMDB_API_KEY, depois a chave que o usuário informa na janela de pesquisa
 # (guardada no banco local, em texto simples) e, por último, a chave
 # embutida pelo build do .exe (módulo _chave_tmdb_embutida, gerado no
-# GitHub Actions a partir do secret TMDB_API_KEY). Sem chave a fonte é
+# GitHub Actions a partir do secret TMDB_KEY). Sem chave a fonte é
 # apenas ignorada, com aviso.
 
 FONTE_WIKIPEDIA = "wikipedia"

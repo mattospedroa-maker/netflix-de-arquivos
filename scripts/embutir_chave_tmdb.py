@@ -12,7 +12,7 @@ import secrets
 chave = os.environ.get("TMDB_API_KEY", "").strip()
 
 if not chave:
-    print("Secret TMDB_API_KEY vazio: o .exe sai sem chave embutida.")
+    print("Secret TMDB_KEY vazio: o .exe sai sem chave embutida.")
     raise SystemExit(0)
 
 mascara = secrets.token_hex(16)
