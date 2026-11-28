@@ -20,5 +20,5 @@ jobs:
       - name: Diagnóstico de animes (informativo)
         continue-on-error: true
         env:
-          TMDB_API_KEY: ${{ secrets.TMDB_KEY || secrets.TMDB_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
         run: python testes/diagnostico_anime.py
