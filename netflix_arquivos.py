@@ -5741,6 +5741,14 @@ def tipo_sugerido_para(arquivos):
     quantos = contagem[principal]
 
     if principal == "Vídeos":
+        em_temporada = any(
+            detectar_temporada_pasta(parte) is not None
+            for a in arquivos for parte in (a["pasta_rel"] or "").split("/")
+        ) or any(detectar_episodio(a["nome"])[0] is not None for a in arquivos)
+
+        if em_temporada:
+            return "Série"
+
         com_episodio = sum(
             1 for a in arquivos
             if a["categoria"] == "Vídeos"
@@ -5920,7 +5928,17 @@ def buscar_opcoes_item(plano, chaves=None, cancelamento=None):
             cand["pontos"] = cand.get("pontos", 0) + 2
 
     candidatos.sort(key=lambda c: -c.get("pontos", 0))
-    opcoes = candidatos[:3]
+    opcoes, vistos = [], set()
+
+    for cand in candidatos:
+        chave = normalizar_texto(cand.get("titulo", ""))
+
+        if chave and chave not in vistos:
+            vistos.add(chave)
+            opcoes.append(cand)
+
+        if len(opcoes) == 3:
+            break
 
     for opcao in opcoes:
         opcao["porcentagem"] = pontos_para_porcentagem(opcao.get("pontos"))
