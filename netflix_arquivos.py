@@ -5675,6 +5675,1009 @@ def pedir_texto(janela, titulo, rotulo, inicial=""):
 
 # ---------- Importação de pasta ----------
 
+# ---------- Importar biblioteca: uma pasta com várias mídias diferentes ----------
+
+COLECAO_REVISAR = "Revisar depois"
+SEGUNDOS_ESCOLHA_AUTO = 3          # tempo para trocar a opção antes de seguir
+MIN_PONTOS_CONFIANCA = 2.0         # abaixo disso o item vai para «Revisar depois»
+_SEPARADOR_AUTOR = re.compile(r"\s+[-–—]\s+")
+_COLCHETES = re.compile(r"\[[^\]]*\]|\{[^}]*\}")
+
+
+def titulo_de_nome(nome, eh_arquivo=True):
+    """
+    Nome de arquivo/pasta -> (título para busca, dica de autor).
+    «Dom Casmurro - Machado de Assis.pdf» -> ("Dom Casmurro", "Machado de Assis")
+    «Cidade.de.Deus.2002.1080p.mkv» -> ("Cidade de Deus (2002)", "")
+    """
+    texto = os.path.splitext(nome)[0] if eh_arquivo else nome
+    texto = _COLCHETES.sub(" ", texto)
+
+    if " " not in texto.strip():
+        texto = texto.replace(".", " ").replace("_", " ")
+    else:
+        texto = texto.replace("_", " ")
+
+    texto = _RUIDO_NOME.sub("", texto)
+    ano = None
+    achado = re.search(r"[\s(\[]((?:19|20)\d{2})[)\]]?\s*$", texto)
+
+    if achado:
+        ano = achado.group(1)
+        texto = texto[:achado.start()]
+
+    texto = re.sub(r"^\s*\d{1,3}\s*[-._)]\s+", "", texto)   # «01 - Nome»
+    autor = ""
+    partes = _SEPARADOR_AUTOR.split(texto.strip(), maxsplit=1)
+
+    if (
+        len(partes) == 2 and partes[0].strip() and partes[1].strip()
+        and not re.fullmatch(r"[\d\s.]+", partes[1])
+    ):
+        texto, autor = partes[0], partes[1]
+
+    texto = re.sub(r"\s+[-–—]\s*\d{1,4}\s*$", "", texto)
+    texto = " ".join(re.sub(r"[\s._\-–—:]+$", "", texto).split())
+    autor = " ".join(autor.split())
+
+    if not texto:
+        texto = " ".join((os.path.splitext(nome)[0] if eh_arquivo else nome)
+                         .replace("_", " ").split())
+
+    return (f"{texto} ({ano})" if ano else texto), autor
+
+
+def tipo_sugerido_para(arquivos):
+    """Tipo do item pelo conteúdo: vídeos, áudios ou documentos."""
+    contagem = {}
+
+    for arquivo in arquivos:
+        contagem[arquivo["categoria"]] = contagem.get(arquivo["categoria"], 0) + 1
+
+    if not contagem:
+        return ""
+
+    principal = max(contagem, key=contagem.get)
+    quantos = contagem[principal]
+
+    if principal == "Vídeos":
+        com_episodio = sum(
+            1 for a in arquivos
+            if a["categoria"] == "Vídeos"
+            and detectar_episodio(a["nome"])[1] is not None
+        )
+        return "Série" if quantos >= 2 and com_episodio >= max(2, quantos // 2) \
+            else ("Série" if quantos >= MIN_VIDEOS_ROTULO_EPISODIO else "Filme")
+
+    if principal == "Áudio":
+        return "Álbum musical" if quantos >= 2 else "Música"
+
+    if principal == "Documentos":
+        exts = {os.path.splitext(a["nome"])[1].lower() for a in arquivos}
+        return "História em quadrinhos" if exts & {".cbz", ".cbr"} else "Livro"
+
+    return ""
+
+
+def _parece_um_item_so(arquivos):
+    """
+    True se os arquivos são partes de UMA obra (episódios, faixas, volumes,
+    «parte 1/2»...). False se parecem obras diferentes lado a lado.
+    """
+    if len(arquivos) <= 1:
+        return True
+
+    # Vários áudios numa pasta quase sempre são faixas de um álbum.
+    audios = sum(1 for a in arquivos if a["categoria"] == "Áudio")
+
+    if audios >= max(2, len(arquivos) * 0.6):
+        return True
+
+    numerados = sum(
+        1 for a in arquivos
+        if detectar_episodio(a["nome"])[1] is not None
+        or re.match(r"\s*\d{1,3}\b", a["nome"])
+    )
+
+    if numerados >= max(2, len(arquivos) // 2):
+        return True
+
+    nomes = [
+        normalizar_texto(re.sub(r"\d+", " ", os.path.splitext(a["nome"])[0]))
+        for a in arquivos
+    ]
+    prefixo = os.path.commonprefix(nomes).strip()
+    menor = min(len(n) for n in nomes) or 1
+    return len(prefixo) >= 0.6 * menor and len(prefixo) >= 4
+
+
+def planejar_biblioteca(arquivos, raiz):
+    """
+    Divide os arquivos de uma pasta em itens do catálogo, sem tocar no disco.
+
+    - cada arquivo solto na pasta escolhida vira um item;
+    - cada subpasta vira um item, com os arquivos dela como episódios,
+      faixas ou partes (temporadas viram grupos);
+    - uma subpasta «de categoria» (Livros/, Filmes/...) com obras
+      diferentes dentro é aberta: cada obra dela vira um item.
+
+    Devolve [{"nome", "autor", "tipo", "grupos", "origem", "caminhos"}].
+    """
+    def arvore(lista, prefixo):
+        """(arquivos diretos, {subpasta: arquivos}) relativos a `prefixo`."""
+        diretos, subpastas = [], {}
+
+        for arquivo in lista:
+            rel = arquivo["pasta_rel"]
+            resto = rel[len(prefixo):].lstrip("/") if prefixo else rel
+
+            if not resto:
+                diretos.append(arquivo)
+            else:
+                subpastas.setdefault(resto.split("/")[0], []).append(arquivo)
+
+        return diretos, subpastas
+
+    def relativo(lista, prefixo):
+        saida = []
+
+        for arquivo in lista:
+            copia = dict(arquivo)
+            rel = arquivo["pasta_rel"]
+            copia["pasta_rel"] = rel[len(prefixo):].lstrip("/")
+            saida.append(copia)
+
+        return saida
+
+    def item(nome, lista, prefixo, eh_arquivo):
+        titulo, autor = titulo_de_nome(nome, eh_arquivo)
+        pasta_item = prefixo if eh_arquivo else (
+            f"{prefixo}/{nome}" if prefixo else nome)
+        linhas, ordem, _ = montar_linhas_importacao(
+            relativo(lista, pasta_item))
+        grupos = agrupar_linhas(linhas, ordem)
+
+        if not grupos:
+            return None
+
+        return {
+            "nome": titulo, "autor": autor, "tipo": tipo_sugerido_para(lista),
+            "grupos": grupos,
+            "origem": (f"{prefixo}/" if prefixo else "") + nome,
+            "caminhos": [c for _, arqs in grupos for _, c in arqs],
+        }
+
+    planos = []
+
+    def abrir(lista, prefixo, nivel):
+        diretos, subpastas = arvore(lista, prefixo)
+
+        for arquivo in diretos:
+            plano = item(arquivo["nome"], [arquivo], prefixo, True)
+
+            if plano:
+                planos.append(plano)
+
+        for nome in sorted(subpastas, key=chave_natural):
+            conteudo = subpastas[nome]
+            caminho = f"{prefixo}/{nome}" if prefixo else nome
+            sub_diretos, sub_pastas = arvore(conteudo, caminho)
+            temporadas = [
+                s for s in sub_pastas if detectar_temporada_pasta(s) is not None
+            ]
+
+            eh_categoria = nivel < 4 and not temporadas and (
+                (sub_pastas and not sub_diretos)
+                or (not sub_pastas and not _parece_um_item_so(sub_diretos))
+            )
+
+            if eh_categoria:
+                abrir(conteudo, caminho, nivel + 1)
+            else:
+                plano = item(nome, conteudo, prefixo, False)
+
+                if plano:
+                    planos.append(plano)
+
+    abrir(arquivos, "", 0)
+    return planos
+
+
+def pontos_para_porcentagem(pontos):
+    """Pontuação interna da busca -> «confiança» mostrada na tela."""
+    return int(max(5, min(99, round((pontos or 0) / 7 * 100))))
+
+
+def buscar_opcoes_item(plano, chaves=None, cancelamento=None):
+    """
+    Opções para um item planejado (pode rodar numa thread).
+    Devolve (opções até 3, índice da melhor ou None). Cada opção ganha
+    «porcentagem» e «miniatura» (bytes da capa reduzida, se houver).
+    """
+    tipo = plano.get("tipo", "")
+    nome = plano["nome"]
+    fontes = [FONTE_WIKIPEDIA]
+    perfil, _ = analisar_tipo(tipo)
+
+    if perfil == "livro":
+        fontes.append(FONTE_OPENLIBRARY)
+
+    if (chaves or {}).get(FONTE_TMDB) and perfil == "audiovisual":
+        fontes.append(FONTE_TMDB)
+
+    candidatos, _ = buscar_em_fontes(nome, tipo, fontes, chaves, cancelamento)
+    base, ano = separar_ano(nome)
+    autor = normalizar_texto(plano.get("autor", ""))
+
+    for cand in candidatos:
+        if cand.get("fonte") != FONTE_WIKIPEDIA:
+            # Outras fontes não pontuam: usa a mesma régua do título.
+            cand["pontos"] = pontuar_candidato(
+                dict(cand, descricao=f"{cand.get('descricao', '')} {tipo}"),
+                base, tipo, ano)
+
+        if autor and autor in normalizar_texto(cand.get("descricao", "")):
+            cand["pontos"] = cand.get("pontos", 0) + 2
+
+    candidatos.sort(key=lambda c: -c.get("pontos", 0))
+    opcoes = candidatos[:3]
+
+    for opcao in opcoes:
+        opcao["porcentagem"] = pontos_para_porcentagem(opcao.get("pontos"))
+        opcao["miniatura"] = None
+
+        if opcao.get("capa_url") and not (
+            cancelamento is not None and cancelamento.is_set()
+        ):
+            try:
+                conteudo = _requisitar(opcao["capa_url"], 15, MAX_BYTES_CAPA)
+
+                if _imagem_valida(conteudo):
+                    opcao["miniatura"] = conteudo
+            except Exception:
+                pass
+
+    melhor = 0 if opcoes and opcoes[0].get("pontos", 0) >= MIN_PONTOS_CONFIANCA \
+        else None
+    return opcoes, melhor
+
+
+def titulo_limpo_da_opcao(opcao, nome_original):
+    """«Interestelar (filme)» -> «Interestelar»; mantém o ano do arquivo."""
+    titulo = re.sub(r"\s*\([^)]*\)\s*$", "", opcao.get("titulo", "")).strip()
+    return titulo or nome_original
+
+
+class JanelaImportarBiblioteca(tk.Toplevel):
+    """
+    Importa uma pasta com várias mídias diferentes: cada subpasta ou arquivo
+    solto vira um item, com capa, título, gêneros etc. buscados sozinhos.
+
+    À esquerda fica a fila; à direita, o arquivo atual e até 3 opções
+    encontradas, com a melhor já escolhida. Depois de alguns segundos o app
+    segue sozinho; um clique numa capa troca a escolha. O que não tiver uma
+    opção confiável é cadastrado só com o nome e entra na coleção
+    «Revisar depois». Em 2º plano a janela vira uma faixa compacta e não
+    espera ninguém. Só LÊ o disco: nada é movido, renomeado ou apagado.
+    """
+
+    TAM_OPCAO = (150, 215)
+    COR_OK = "#46be64"
+    COR_ATENCAO = COR_ULTIMO_ARQUIVO
+    COR_FUNDO_LISTA = "#1c1c1c"
+
+    def __init__(self, master, db, ao_terminar, pasta_inicial=None):
+        super().__init__(master)
+        configurar_tema_escuro(self)
+        self.configure(bg=FUNDO_CARD)
+        self.db = db
+        self.ao_terminar = ao_terminar
+        self._fila = queue.Queue()
+        self._cancelamento = threading.Event()
+        self._chaves = chaves_de_api(db)
+        self._planos = []
+        self._idx = -1
+        self._opcoes = []
+        self._escolha = None
+        self._dados = {}             # índice da opção -> dados detalhados
+        self._buscando_dados = set()
+        self._esperando_dados = False
+        self._restante = 0
+        self._job_contagem = None
+        self._pausado = False
+        self._segundo_plano = False
+        self._terminado = False
+        self._fotos = []
+        self._colecao_revisar = None
+        self._ultima_atualizacao = 0.0
+        self._contagem = {"novos": 0, "revisar": 0, "pulados": 0,
+                          "ja_existiam": 0, "erros": 0}
+
+        self.title("Importar biblioteca")
+        self.geometry(px_geo("1000x640"))
+        self.minsize(px(760), px(520))
+        self.protocol("WM_DELETE_WINDOW", self._cancelar)
+        self.bind("<Destroy>", self._ao_destruir, add="+")
+
+        self._montar()
+        centralizar_janela(self, master)
+
+        pasta = pasta_inicial or filedialog.askdirectory(
+            parent=self, title="Escolha a pasta da sua biblioteca")
+
+        if not pasta:
+            self.destroy()
+            return
+
+        self._raiz = os.path.abspath(pasta)
+        self.lbl_status.configure(
+            text=f"Analisando «{os.path.basename(self._raiz) or self._raiz}»…")
+        mapa = self.db.mapa_caminhos()
+        threading.Thread(
+            target=self._trabalho_planejar, args=(self._raiz, mapa),
+            daemon=True).start()
+        self.after(80, self._ler_fila)
+
+    # ----- montagem -----
+
+    def _montar(self):
+        corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
+        corpo.pack(fill="both", expand=True)
+        self.corpo = corpo
+
+        topo = ttk.Frame(corpo, style="Escuro.TFrame")
+        topo.pack(fill="x")
+        self.lbl_titulo = ttk.Label(
+            topo, text="Importar biblioteca", style="EscuroTitulo.TLabel")
+        self.lbl_titulo.pack(side="left")
+        self.lbl_status = ttk.Label(
+            corpo, style="EscuroCinza.TLabel", wraplength=px(900),
+            text="Cada subpasta ou arquivo solto vira um item. Os arquivos "
+                 "originais não são movidos, renomeados nem apagados.")
+        self.lbl_status.pack(anchor="w", pady=(2, 8))
+
+        linha_prog = ttk.Frame(corpo, style="Escuro.TFrame")
+        linha_prog.pack(fill="x", pady=(0, 10))
+        self.barra = tk.Canvas(
+            linha_prog, height=px(10), bg="#333333", highlightthickness=0, bd=0)
+        self.barra.pack(side="left", fill="x", expand=True)
+        self.barra.bind("<Configure>", lambda e: self._desenhar_progresso())
+        self.lbl_progresso = ttk.Label(
+            linha_prog, style="EscuroCinza.TLabel", text="")
+        self.lbl_progresso.pack(side="left", padx=(12, 0))
+
+        self.meio = ttk.Frame(corpo, style="Escuro.TFrame")
+        self.meio.pack(fill="both", expand=True)
+
+        esquerda = tk.Frame(self.meio, bg=self.COR_FUNDO_LISTA, width=px(290))
+        esquerda.pack(side="left", fill="y")
+        esquerda.pack_propagate(False)
+        self.lista = tk.Listbox(
+            esquerda, bg=self.COR_FUNDO_LISTA, fg="white", bd=0,
+            highlightthickness=0, activestyle="none",
+            selectbackground="#3a1214", selectforeground="white",
+            font=("Segoe UI", 10), exportselection=False)
+        barra_lista = ttk.Scrollbar(esquerda, command=self.lista.yview)
+        self.lista.configure(yscrollcommand=barra_lista.set)
+        barra_lista.pack(side="right", fill="y")
+        self.lista.pack(side="left", fill="both", expand=True,
+                        padx=(8, 0), pady=8)
+
+        direita = ttk.Frame(self.meio, style="Escuro.TFrame", padding=(18, 0, 0, 0))
+        direita.pack(side="left", fill="both", expand=True)
+        ttk.Label(direita, text="Arquivo", style="EscuroCinza.TLabel").pack(
+            anchor="w")
+        self.lbl_arquivo = tk.Label(
+            direita, text="…", bg=FUNDO_CARD, fg="white", anchor="w",
+            justify="left", wraplength=px(620), font=("Segoe UI", 15, "bold"))
+        self.lbl_arquivo.pack(anchor="w", fill="x")
+        self.lbl_opcoes = ttk.Label(
+            direita, style="EscuroCinza.TLabel",
+            text="Opções encontradas (a melhor já vem escolhida):")
+        self.lbl_opcoes.pack(anchor="w", pady=(10, 6))
+
+        self.area_opcoes = ttk.Frame(direita, style="Escuro.TFrame")
+        self.area_opcoes.pack(anchor="w", fill="x")
+        self.slots = []
+        largura, altura = (px(v) for v in self.TAM_OPCAO)
+
+        for i in range(3):
+            slot = ttk.Frame(self.area_opcoes, style="Escuro.TFrame")
+            slot.pack(side="left", padx=(0, px(18)), anchor="n")
+            canvas = tk.Canvas(
+                slot, width=largura, height=altura, bg="#222222",
+                highlightthickness=px(3), highlightbackground=FUNDO_CARD,
+                bd=0, cursor="hand2")
+            canvas.pack()
+            nome = tk.Label(
+                slot, text="", bg=FUNDO_CARD, fg="white", anchor="w",
+                justify="left", wraplength=largura,
+                font=("Segoe UI", 10, "bold"))
+            nome.pack(anchor="w", pady=(4, 0))
+            legenda = tk.Label(
+                slot, text="", bg=FUNDO_CARD, fg=COR_APAGADA, anchor="w",
+                justify="left", wraplength=largura, font=("Segoe UI", 8))
+            legenda.pack(anchor="w")
+
+            for widget in (canvas, nome, legenda):
+                widget.bind("<Button-1>", lambda e, j=i: self._escolher(j))
+
+            self.slots.append((slot, canvas, nome, legenda))
+
+        self.lbl_contagem = tk.Label(
+            direita, text="", bg=FUNDO_CARD, fg=self.COR_ATENCAO, anchor="w",
+            font=("Segoe UI", 10))
+        self.lbl_contagem.pack(anchor="w", pady=(10, 0))
+
+        rodape = ttk.Frame(corpo, style="Escuro.TFrame")
+        rodape.pack(fill="x", pady=(12, 0))
+        self.rodape = rodape
+        self.btn_pausar = ttk.Button(
+            rodape, text="Pausar", style="Escuro.TButton",
+            command=self._alternar_pausa)
+        self.btn_pausar.pack(side="left")
+        self.btn_cancelar = ttk.Button(
+            rodape, text="Cancelar", style="Escuro.TButton",
+            command=self._cancelar)
+        self.btn_cancelar.pack(side="left", padx=(8, 0))
+        self.btn_pular = ttk.Button(
+            rodape, text="Pular este", style="Escuro.TButton",
+            command=self._pular)
+        self.btn_pular.pack(side="left", padx=(px(40), 0))
+        self.btn_revisar = ttk.Button(
+            rodape, text="Revisar depois", style="Escuro.TButton",
+            command=lambda: self._confirmar(revisar=True))
+        self.btn_revisar.pack(side="left", padx=(8, 0))
+        self.btn_fundo = ttk.Button(
+            rodape, text="Rodar em 2º plano", style="Destaque.TButton",
+            command=self._alternar_segundo_plano)
+        self.btn_fundo.pack(side="right")
+        self._habilitar_item(False)
+
+    # ----- threads (nunca mexem no Tk: só escrevem na fila) -----
+
+    def _trabalho_planejar(self, raiz, mapa):
+        try:
+            varredura = varrer_pasta(raiz, cancelamento=self._cancelamento)
+            arquivos = filtrar_arquivos(
+                [a for a in varredura["arquivos"] if not a["erro"]],
+                CATEGORIAS_PADRAO)
+            novos, ja_existiam = [], 0
+
+            for arquivo in arquivos:
+                try:
+                    chave = normalizar_caminho_local(arquivo["caminho"])
+                except (OSError, ValueError, RuntimeError):
+                    chave = arquivo["caminho"]
+
+                if chave in mapa:
+                    ja_existiam += 1
+                else:
+                    novos.append(arquivo)
+
+            self._fila.put(("plano", planejar_biblioteca(novos, raiz),
+                            ja_existiam))
+        except Exception as erro:
+            self._fila.put(("falha", mensagem_de_erro(erro)))
+
+    def _trabalho_opcoes(self, idx, plano):
+        try:
+            opcoes, melhor = buscar_opcoes_item(
+                plano, self._chaves, self._cancelamento)
+        except Exception as erro:
+            opcoes, melhor = [], None
+            self._fila.put(("aviso", mensagem_de_erro(erro)))
+
+        self._fila.put(("opcoes", idx, opcoes, melhor))
+
+    def _trabalho_dados(self, idx, j, opcao, tipo):
+        try:
+            dados = detalhar_candidato(opcao, tipo, self._chaves)
+        except Exception as erro:
+            dados = _dados_vazios(opcao.get("titulo", ""))
+            dados["erros"].append(mensagem_de_erro(erro))
+
+        self._fila.put(("dados", idx, j, dados))
+
+    def _ler_fila(self):
+        if not widget_existe(self):
+            return
+
+        try:
+            while True:
+                self._tratar(self._fila.get_nowait())
+        except queue.Empty:
+            pass
+
+        self.after(80, self._ler_fila)
+
+    def _tratar(self, msg):
+        tipo = msg[0]
+
+        if tipo == "plano":
+            self._receber_plano(msg[1], msg[2])
+        elif tipo == "falha":
+            self.lbl_status.configure(text=f"Não foi possível ler a pasta: {msg[1]}")
+            self._terminar()
+        elif tipo == "opcoes" and msg[1] == self._idx:
+            self._receber_opcoes(msg[2], msg[3])
+        elif tipo == "dados" and msg[1] == self._idx:
+            self._buscando_dados.discard(msg[2])
+            self._dados[msg[2]] = msg[3]
+
+            if self._esperando_dados and msg[2] == self._escolha:
+                self._esperando_dados = False
+                self._cadastrar(self._revisar_pendente)
+
+    # ----- fluxo -----
+
+    def _receber_plano(self, planos, ja_existiam):
+        self._planos = planos
+        self._contagem["ja_existiam"] = ja_existiam
+
+        if not planos:
+            self.lbl_status.configure(
+                text="Nenhuma mídia nova encontrada nessa pasta"
+                + (f" ({ja_existiam} arquivo(s) já estavam no catálogo)."
+                   if ja_existiam else "."))
+            self._terminar()
+            return
+
+        self.lbl_status.configure(
+            text=f"{len(planos)} item(ns) encontrados em "
+                 f"«{os.path.basename(self._raiz) or self._raiz}». "
+                 "Cada um é cadastrado com o que o app encontrar.")
+
+        for plano in planos:
+            self.lista.insert("end", f"  ·  {plano['origem']}")
+            self.lista.itemconfigure("end", foreground=COR_APAGADA)
+
+        self._proximo()
+
+    def _proximo(self):
+        self._parar_contagem()
+        self._idx += 1
+        self._desenhar_progresso()
+
+        if self._idx >= len(self._planos) or self._cancelamento.is_set():
+            self._terminar()
+            return
+
+        plano = self._planos[self._idx]
+        self._opcoes, self._escolha = [], None
+        self._dados, self._buscando_dados = {}, set()
+        self._esperando_dados = False
+        self._marcar(self._idx, "⟳", "white")
+        self.lista.selection_clear(0, "end")
+        self.lista.selection_set(self._idx)
+        self.lista.see(min(len(self._planos) - 1, self._idx + 3))
+        self.lbl_arquivo.configure(text=plano["origem"])
+        self.lbl_opcoes.configure(
+            text=f"Buscando «{plano['nome']}»"
+                 + (f" ({plano['tipo'].lower()})" if plano["tipo"] else "")
+                 + "…")
+        self.lbl_contagem.configure(text="")
+        self._limpar_opcoes()
+        self._habilitar_item(False)
+        threading.Thread(
+            target=self._trabalho_opcoes, args=(self._idx, plano),
+            daemon=True).start()
+
+    def _receber_opcoes(self, opcoes, melhor):
+        self._opcoes, self._escolha = opcoes, melhor
+        self._habilitar_item(True)
+
+        if not opcoes:
+            self.lbl_opcoes.configure(
+                text="Nada encontrado: vai ser cadastrado só com o nome e "
+                     "entrar em «Revisar depois».")
+        elif melhor is None:
+            self.lbl_opcoes.configure(
+                text="Nenhuma opção confiável. Clique numa capa para usar, "
+                     "ou deixe seguir: entra em «Revisar depois».")
+        else:
+            self.lbl_opcoes.configure(
+                text="Opções encontradas (a melhor já vem escolhida):")
+
+        self._desenhar_opcoes()
+
+        if melhor is not None:
+            self._pedir_dados(melhor)
+
+        self._iniciar_contagem(
+            SEGUNDOS_ESCOLHA_AUTO if opcoes else 1)
+
+    def _pedir_dados(self, j):
+        if j in self._dados or j in self._buscando_dados:
+            return
+
+        self._buscando_dados.add(j)
+        threading.Thread(
+            target=self._trabalho_dados,
+            args=(self._idx, j, self._opcoes[j], self._planos[self._idx]["tipo"]),
+            daemon=True).start()
+
+    def _escolher(self, j):
+        if j >= len(self._opcoes) or self._idx >= len(self._planos):
+            return
+
+        self._escolha = j
+        self._desenhar_opcoes()
+        self._pedir_dados(j)
+
+        if not self._pausado:
+            self._iniciar_contagem(1)
+
+    def _iniciar_contagem(self, segundos):
+        self._parar_contagem()
+        self._restante = 0 if self._segundo_plano else segundos
+        self._tique()
+
+    def _parar_contagem(self):
+        if self._job_contagem is not None:
+            try:
+                self.after_cancel(self._job_contagem)
+            except tk.TclError:
+                pass
+
+            self._job_contagem = None
+
+    def _tique(self):
+        self._job_contagem = None
+
+        if not widget_existe(self):
+            return
+
+        if self._pausado:
+            self.lbl_contagem.configure(text="Pausado.")
+            return
+
+        if self._restante <= 0:
+            self.lbl_contagem.configure(text="")
+            self._confirmar()
+            return
+
+        self.lbl_contagem.configure(
+            text=f"Segue sozinho em {self._restante} s…  "
+                 "(clique numa capa para trocar)" if self._opcoes
+            else f"Segue sozinho em {self._restante} s…")
+        self._restante -= 1
+        self._job_contagem = self.after(1000, self._tique)
+
+    def _confirmar(self, revisar=False):
+        if self._idx < 0 or self._idx >= len(self._planos):
+            return
+
+        self._parar_contagem()
+        self._habilitar_item(False)
+        self._revisar_pendente = revisar
+
+        if self._escolha is not None and self._escolha not in self._dados:
+            self._esperando_dados = True
+            self._pedir_dados(self._escolha)
+            self.lbl_contagem.configure(text="Baixando capa e detalhes…")
+            return
+
+        self._cadastrar(revisar)
+
+    def _pular(self):
+        if 0 <= self._idx < len(self._planos):
+            self._contagem["pulados"] += 1
+            self._marcar(self._idx, "–", COR_APAGADA)
+            self._proximo()
+
+    def _colecao_revisar_id(self):
+        if self._colecao_revisar is None:
+            existente = self.db._colecao_com_nome(COLECAO_REVISAR)
+            self._colecao_revisar = existente or self.db.criar_colecao(
+                COLECAO_REVISAR)
+
+        return self._colecao_revisar
+
+    def _cadastrar(self, revisar=False):
+        plano = self._planos[self._idx]
+        nome_base = separar_ano(plano["nome"])[0] or plano["nome"]
+        dados = self._dados.get(self._escolha) if self._escolha is not None \
+            else None
+        revisar = revisar or dados is None
+
+        def junta(chave, limite):
+            return ", ".join((dados or {}).get(chave, [])[:limite])
+
+        nome = (titulo_limpo_da_opcao(self._opcoes[self._escolha], nome_base)
+                if dados else nome_base)
+        capa = ""
+
+        if dados and dados.get("capa_bytes"):
+            try:
+                conteudo, ext = processar_capa(
+                    dados["capa_bytes"], MODO_CAPA_PREENCHER)
+                capa = gravar_capa_nova(conteudo, nome, ext)
+            except (ValueError, OSError):
+                capa = ""
+
+        try:
+            item_id = self.db.inserir(
+                nome, codificar_grupos(plano["grupos"]), capa,
+                junta("palavras_chave", MAX_PALAVRAS_CHAVE_AUTO),
+                junta("generos", MAX_GENEROS_AUTO),
+                participantes=junta("participantes", MAX_PARTICIPANTES_AUTO),
+                sinopse=(dados or {}).get("sinopse", ""),
+                tipo=plano["tipo"],
+                diretor=junta("diretor", MAX_DIRETORES_AUTO) or plano["autor"],
+                estudio=junta("estudio", MAX_ESTUDIOS_AUTO),
+            )
+
+            if revisar:
+                self.db.adicionar_item_colecao(self._colecao_revisar_id(), item_id)
+        except (sqlite3.Error, ValueError) as erro:
+            self._contagem["erros"] += 1
+            self._marcar(self._idx, "✗", COR_ERRO_BUSCA, f"erro: {erro}")
+            self._proximo()
+            return
+
+        if revisar:
+            self._contagem["revisar"] += 1
+            self._marcar(self._idx, "!", self.COR_ATENCAO, f"{nome} (revisar)")
+        else:
+            self._contagem["novos"] += 1
+            self._marcar(self._idx, "✓", self.COR_OK, nome)
+
+        # Em 2º plano a tela principal vai mostrando os itens novos.
+        if self._segundo_plano and time.time() - self._ultima_atualizacao > 4:
+            self._ultima_atualizacao = time.time()
+
+            try:
+                self.ao_terminar(None)
+            except Exception:
+                pass
+
+        self._proximo()
+
+    def _terminar(self):
+        self._terminado = True
+        self._parar_contagem()
+        self._desenhar_progresso()
+        c = self._contagem
+        partes = [f"{c['novos'] + c['revisar']} cadastrado(s)"]
+
+        if c["revisar"]:
+            partes.append(f"{c['revisar']} para revisar")
+        if c["pulados"]:
+            partes.append(f"{c['pulados']} pulado(s)")
+        if c["ja_existiam"]:
+            partes.append(f"{c['ja_existiam']} arquivo(s) já estavam no catálogo")
+        if c["erros"]:
+            partes.append(f"{c['erros']} com erro")
+
+        if self._planos:
+            self.lbl_status.configure(text="Pronto: " + " · ".join(partes) + ".")
+
+        self.lbl_arquivo.configure(text="Importação concluída" if self._planos
+                                   else "Nada para importar")
+        self.lbl_opcoes.configure(text="")
+        self.lbl_contagem.configure(text="")
+        self._limpar_opcoes()
+
+        for botao in (self.btn_pausar, self.btn_pular, self.btn_revisar):
+            botao.pack_forget()
+
+        self.btn_cancelar.configure(text="Fechar", command=self.destroy)
+
+        if c["revisar"]:
+            self.btn_fundo.configure(
+                text="Ver itens para revisar",
+                command=lambda: self._fechar_e(self._colecao_revisar))
+        else:
+            self.btn_fundo.pack_forget()
+
+        if self._segundo_plano:
+            self._alternar_segundo_plano()
+
+        if c["novos"] or c["revisar"]:
+            try:
+                self.ao_terminar(None)
+            except Exception:
+                pass
+
+            notificar("Biblioteca importada: " + " · ".join(partes) + ".",
+                      "ok", chave="biblioteca")
+
+    def _fechar_e(self, colecao_id):
+        self.destroy()
+
+        try:
+            self.ao_terminar(colecao_id)
+        except Exception:
+            pass
+
+    # ----- controles -----
+
+    def _alternar_pausa(self):
+        self._pausado = not self._pausado
+        self.btn_pausar.configure(text="Continuar" if self._pausado else "Pausar")
+
+        if not self._pausado and self._opcoes is not None \
+                and self._job_contagem is None and not self._esperando_dados \
+                and 0 <= self._idx < len(self._planos) \
+                and str(self.btn_pular.cget("state")) != "disabled":
+            self._iniciar_contagem(1)
+        elif self._pausado:
+            self._parar_contagem()
+            self.lbl_contagem.configure(text="Pausado.")
+
+    def _cancelar(self):
+        if self._terminado or not self._planos:
+            self._cancelamento.set()
+            self.destroy()
+            return
+
+        if not messagebox.askyesno(
+            "Cancelar importação",
+            "Parar a importação? O que já foi cadastrado continua no catálogo.",
+            parent=self
+        ):
+            return
+
+        self._cancelamento.set()
+        self._parar_contagem()
+        self._idx = len(self._planos)
+        self._terminar()
+
+    def _alternar_segundo_plano(self):
+        self._segundo_plano = not self._segundo_plano
+
+        if self._segundo_plano:
+            self.meio.pack_forget()
+            self.lbl_status.pack_forget()
+
+            for botao in (self.btn_pular, self.btn_revisar):
+                botao.pack_forget()
+
+            self.btn_fundo.configure(text="Ver detalhes")
+            self.lbl_titulo.configure(text="⟳ Importando biblioteca")
+            self.minsize(px(420), px(110))
+            largura, altura = px(620), px(130)
+
+            try:
+                mestre = self.master
+                x = mestre.winfo_rootx() + mestre.winfo_width() - largura - px(20)
+                y = mestre.winfo_rooty() + mestre.winfo_height() - altura - px(20)
+                self.geometry(f"{largura}x{altura}+{max(0, x)}+{max(0, y)}")
+            except tk.TclError:
+                self.geometry(f"{largura}x{altura}")
+
+            if self._job_contagem is not None and not self._pausado:
+                self._iniciar_contagem(0)
+        else:
+            self.lbl_titulo.configure(text="Importar biblioteca")
+            self.lbl_status.pack(anchor="w", pady=(2, 8), after=self.lbl_titulo.master)
+            self.meio.pack(fill="both", expand=True, before=self.rodape)
+
+            if not self._terminado:
+                self.btn_pular.pack(side="left", padx=(px(40), 0), after=self.btn_cancelar)
+                self.btn_revisar.pack(side="left", padx=(8, 0), after=self.btn_pular)
+                self.btn_fundo.configure(text="Rodar em 2º plano")
+
+            self.minsize(px(760), px(520))
+            self.geometry(px_geo("1000x640"))
+            centralizar_janela(self, self.master)
+
+    def _habilitar_item(self, ativo):
+        estado = "normal" if ativo else "disabled"
+
+        for botao in (self.btn_pular, self.btn_revisar):
+            botao.configure(state=estado)
+
+    # ----- desenho -----
+
+    def _marcar(self, idx, simbolo, cor, texto=None):
+        plano = self._planos[idx]
+        self.lista.delete(idx)
+        self.lista.insert(idx, f"  {simbolo}  {texto or plano['origem']}")
+        self.lista.itemconfigure(idx, foreground=cor)
+
+    def _desenhar_progresso(self):
+        total = len(self._planos)
+        feitos = min(max(self._idx, 0), total) if not self._terminado else total
+        largura = max(1, self.barra.winfo_width())
+        self.barra.delete("all")
+
+        if total:
+            self.barra.create_rectangle(
+                0, 0, int(largura * feitos / total), px(10),
+                fill=COR_DESTAQUE, width=0)
+
+        texto = f"{feitos} de {total}" if total else ""
+
+        if self._contagem["revisar"]:
+            texto += f" · {self._contagem['revisar']} para revisar"
+
+        self.lbl_progresso.configure(text=texto)
+
+    def _limpar_opcoes(self):
+        self._fotos = []
+
+        ativo = 0 <= self._idx < len(self._planos) and not self._terminado
+
+        for slot, canvas, nome, legenda in self.slots:
+            canvas.delete("all")
+            canvas.configure(
+                highlightbackground=FUNDO_CARD,
+                bg="#222222" if ativo else FUNDO_CARD)
+            nome.configure(text="")
+            legenda.configure(text="")
+
+        if ativo:
+            _, canvas, _, _ = self.slots[0]
+            canvas.create_text(
+                px(self.TAM_OPCAO[0]) // 2, px(self.TAM_OPCAO[1]) // 2,
+                text="buscando…", fill=COR_APAGADA, font=("Segoe UI", 10))
+
+    def _desenhar_opcoes(self):
+        self._fotos = []
+        largura, altura = (px(v) for v in self.TAM_OPCAO)
+
+        for i, (slot, canvas, nome, legenda) in enumerate(self.slots):
+            canvas.delete("all")
+
+            if i >= len(self._opcoes):
+                canvas.configure(highlightbackground=FUNDO_CARD, bg=FUNDO_CARD)
+                nome.configure(text="")
+                legenda.configure(text="")
+                continue
+
+            opcao = self._opcoes[i]
+            canvas.configure(bg="#222222")
+            foto = None
+
+            if PIL_DISPONIVEL and opcao.get("miniatura"):
+                try:
+                    with Image.open(io.BytesIO(opcao["miniatura"])) as im:
+                        foto = ImageTk.PhotoImage(
+                            enquadrar_capa_auto(im, (largura, altura)))
+                except Exception:
+                    foto = None
+
+            if foto is not None:
+                canvas.create_image(0, 0, image=foto, anchor="nw")
+                self._fotos.append(foto)
+            else:
+                canvas.create_text(
+                    largura // 2, altura // 2, text="(sem capa)",
+                    fill=COR_APAGADA, font=("Segoe UI", 9))
+
+            escolhida = i == self._escolha
+            canvas.configure(
+                highlightbackground=COR_DESTAQUE if escolhida else FUNDO_CARD)
+            pct = opcao.get("porcentagem") or pontos_para_porcentagem(
+                opcao.get("pontos"))
+            selo = f"✓ {pct}%" if escolhida else f"{pct}%"
+            x2 = px(10) + px(9) * len(selo)
+            canvas.create_rectangle(
+                px(6), px(6), x2, px(26),
+                fill=COR_DESTAQUE if escolhida else "#000000", width=0)
+            canvas.create_text(
+                px(10), px(16), text=selo, anchor="w", fill="white",
+                font=("Segoe UI", 9, "bold"))
+
+            fonte = dict(FONTES_METADADOS).get(opcao.get("fonte"), "")
+            fonte = fonte.split(" ")[0] if fonte else ""
+            descricao = (opcao.get("descricao") or "").strip()
+            partes = [p for p in (
+                descricao[:60] if descricao else "",
+                str(opcao.get("ano") or "") if opcao.get("ano") and
+                str(opcao.get("ano")) not in descricao else "",
+                fonte) if p]
+            nome.configure(text=opcao.get("titulo", ""))
+            legenda.configure(text=" · ".join(partes))
+
+    def _ao_destruir(self, evento):
+        if evento.widget is self:
+            self._cancelamento.set()
+            self._parar_contagem()
+
+
 class JanelaImportarPasta(tk.Toplevel):
     """
     Importa uma pasta inteira para o catálogo com prévia editável.
@@ -12340,7 +13343,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("Netflix de Arquivos")
-        largura, altura = px(1150), px(720)
+        largura, altura = px(1280), px(720)
         largura = min(largura, int(self.root.winfo_screenwidth() * 0.92))
         altura = min(altura, int(self.root.winfo_screenheight() * 0.88))
         self.root.geometry(f"{largura}x{altura}")
@@ -12523,6 +13526,16 @@ class App:
             padx=12, pady=6, cursor="hand2"
         ).pack(side="left", padx=(8, 0))
 
+        tk.Button(
+            ferramentas,
+            text="🎞 Importar biblioteca",
+            command=self.abrir_importador_biblioteca,
+            bg="#262626", fg="white",
+            activebackground="#3a3a3a", activeforeground="white",
+            bd=0, font=("Segoe UI", 9, "bold"),
+            padx=12, pady=6, cursor="hand2"
+        ).pack(side="left", padx=(8, 0))
+
         self.btn_selecao = tk.Button(
             ferramentas, text="☑ Selecionar",
             command=self.alternar_modo_selecao,
@@ -12699,6 +13712,20 @@ class App:
                     fade=False)
 
         JanelaOrganizarArquivos(self.root, self.db, item_id, concluido)
+
+    def abrir_importador_biblioteca(self, pasta_inicial=None):
+        self._fechar_sugestoes()
+
+        def terminou(colecao_id):
+            self._atualizar_filtros_disponiveis()
+
+            if colecao_id is not None:
+                self.abrir_colecao(colecao_id)
+            else:
+                self.recarregar()
+
+        JanelaImportarBiblioteca(
+            self.root, self.db, terminou, pasta_inicial=pasta_inicial)
 
     def abrir_importador_pasta(self, pasta_inicial=None):
         self._fechar_sugestoes()
