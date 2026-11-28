@@ -16,4 +16,4 @@ jobs:
       - name: Buscar metadados de títulos conhecidos
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
-        run: python testes/testar_metadados.py
+        run: python testes/diag_nomes.py
