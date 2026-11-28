@@ -6015,6 +6015,83 @@ class CatalogoExistente:
                 pass
 
 
+TIPOS_BIBLIOTECA = (
+    # (categoria interna, rótulo, ícone, descrição, marcado por padrão)
+    ("Vídeos", "Vídeos", "▶", "filmes, séries", True),
+    ("Áudio", "Áudio", "♪", "músicas, álbuns", True),
+    ("Documentos", "Textos", "❏", "livros, PDFs, HQs", True),
+    ("Imagens", "Imagens", "▣", "fotos, artes", False),
+)
+_ROTULO_TIPO = {c: r.lower() for c, r, _, _, _ in TIPOS_BIBLIOTECA}
+_ROTULO_TIPO_SING = {"Vídeos": "vídeo", "Áudio": "áudio",
+                     "Documentos": "texto", "Imagens": "imagem"}
+
+
+def separar_intrusos(arquivos):
+    """
+    Acha arquivos de um tipo diferente do resto da pasta onde estão (um
+    vídeo salvo sem querer na pasta de um livro, a capa .jpg de um álbum).
+    O tipo «da pasta» é o mais frequente; um arquivo com o nome parecido
+    com o da pasta conta mais (desempata «Dom Casmurro.pdf» x «video.mp4»).
+    A pasta escolhida em si (arquivos soltos) nunca é analisada.
+
+    Devolve (normais, intrusos), com intrusos = [(arquivo, motivo)].
+    """
+    por_pasta = {}
+
+    for arquivo in arquivos:
+        por_pasta.setdefault(arquivo["pasta_rel"], []).append(arquivo)
+
+    intrusos_ids = {}
+
+    for pasta, lista in por_pasta.items():
+        if not pasta:
+            continue
+
+        nome_pasta = normalizar_texto(re.sub(r"[\W_]+", " ", pasta.split("/")[-1]))
+        contagem, pontos = {}, {}
+
+        for arquivo in lista:
+            cat = arquivo["categoria"]
+            contagem[cat] = contagem.get(cat, 0) + 1
+            stem = normalizar_texto(re.sub(
+                r"[\W_]+", " ", os.path.splitext(arquivo["nome"])[0]))
+            parecido = len(nome_pasta) >= 3 and (
+                nome_pasta in stem or (len(stem) >= 3 and stem in nome_pasta))
+            pontos[cat] = pontos.get(cat, 0) + 1 + (2 if parecido else 0)
+
+        if len(contagem) < 2:
+            continue
+
+        sem_imagens = {c: p for c, p in pontos.items() if c != "Imagens"}
+        dominante = max(sem_imagens or pontos, key=(sem_imagens or pontos).get)
+        eh_temporada = detectar_temporada_pasta(pasta.split("/")[-1]) is not None
+        tipo_pasta = {
+            "Vídeos": "série" if eh_temporada or contagem[dominante] >= 3
+            else "filme",
+            "Áudio": "álbum" if contagem[dominante] >= 2 else "música",
+            "Documentos": "livro",
+            "Imagens": "imagens",
+        }.get(dominante, dominante.lower())
+
+        for arquivo in lista:
+            cat = arquivo["categoria"]
+
+            if cat == dominante:
+                continue
+
+            pouco = contagem[cat] <= max(1, contagem[dominante] * 0.34)
+
+            if cat == "Imagens" or (pouco and pontos[dominante] > pontos[cat]):
+                motivo = (f"{_ROTULO_TIPO_SING.get(cat, cat.lower())} numa "
+                          f"pasta de {tipo_pasta}")
+                intrusos_ids[id(arquivo)] = motivo
+
+    normais = [a for a in arquivos if id(a) not in intrusos_ids]
+    intrusos = [(a, intrusos_ids[id(a)]) for a in arquivos if id(a) in intrusos_ids]
+    return normais, intrusos
+
+
 def pontos_para_porcentagem(pontos):
     """Pontuação interna da busca -> «confiança» mostrada na tela."""
     return int(max(5, min(99, round((pontos or 0) / 7 * 100))))
@@ -6156,7 +6233,7 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             text=f"Analisando «{os.path.basename(self._raiz) or self._raiz}»…")
         self._catalogo = CatalogoExistente(self.db)
         threading.Thread(
-            target=self._trabalho_planejar, args=(self._raiz, self._catalogo),
+            target=self._trabalho_varrer, args=(self._raiz, self._catalogo),
             daemon=True).start()
         self.after(80, self._ler_fila)
 
@@ -6188,6 +6265,8 @@ class JanelaImportarBiblioteca(tk.Toplevel):
             linha_prog, style="EscuroCinza.TLabel", text="")
         self.lbl_progresso.pack(side="left", padx=(12, 0))
 
+        self.meio_ancora = ttk.Frame(corpo, style="Escuro.TFrame", height=0)
+        self.meio_ancora.pack(fill="x")
         self.meio = ttk.Frame(corpo, style="Escuro.TFrame")
         self.meio.pack(fill="both", expand=True)
 
@@ -6278,12 +6357,12 @@ class JanelaImportarBiblioteca(tk.Toplevel):
 
     # ----- threads (nunca mexem no Tk: só escrevem na fila) -----
 
-    def _trabalho_planejar(self, raiz, catalogo):
+    def _trabalho_varrer(self, raiz, catalogo):
         try:
             varredura = varrer_pasta(raiz, cancelamento=self._cancelamento)
             arquivos = filtrar_arquivos(
                 [a for a in varredura["arquivos"] if not a["erro"]],
-                CATEGORIAS_PADRAO)
+                [c for c, *_ in TIPOS_BIBLIOTECA])
             novos, ja_existiam = [], 0
 
             for arquivo in arquivos:
@@ -6292,7 +6371,14 @@ class JanelaImportarBiblioteca(tk.Toplevel):
                 else:
                     novos.append(arquivo)
 
-            planos = planejar_biblioteca(novos, raiz)
+            normais, intrusos = separar_intrusos(novos)
+            self._fila.put(("resumo", normais, intrusos, ja_existiam))
+        except Exception as erro:
+            self._fila.put(("falha", mensagem_de_erro(erro)))
+
+    def _trabalho_planejar(self, arquivos, raiz, catalogo, ja_existiam):
+        try:
+            planos = planejar_biblioteca(arquivos, raiz)
 
             for plano in planos:
                 plano["existente"] = catalogo.item_com_titulo(
@@ -6336,7 +6422,9 @@ class JanelaImportarBiblioteca(tk.Toplevel):
     def _tratar(self, msg):
         tipo = msg[0]
 
-        if tipo == "plano":
+        if tipo == "resumo":
+            self._mostrar_resumo(msg[1], msg[2], msg[3])
+        elif tipo == "plano":
             self._receber_plano(msg[1], msg[2])
         elif tipo == "falha":
             self.lbl_status.configure(text=f"Não foi possível ler a pasta: {msg[1]}")
@@ -6352,6 +6440,185 @@ class JanelaImportarBiblioteca(tk.Toplevel):
                 self._cadastrar(self._revisar_pendente)
 
     # ----- fluxo -----
+
+    def _mostrar_resumo(self, arquivos, intrusos, ja_existiam):
+        """Cartões por tipo (já marcados) e os «intrusos» já separados."""
+        self._arquivos = arquivos
+        self._intrusos = intrusos
+        self._ja_existiam = ja_existiam
+        self._incluidos = set()
+        self.vars_tipo = {}
+        contagem = {}
+
+        for arquivo in arquivos + [a for a, _ in intrusos]:
+            contagem[arquivo["categoria"]] = contagem.get(arquivo["categoria"], 0) + 1
+
+        nome_pasta = os.path.basename(self._raiz) or self._raiz
+
+        if not arquivos and not intrusos:
+            self.lbl_status.configure(
+                text="Nenhuma mídia nova encontrada nessa pasta"
+                + (f" ({ja_existiam} arquivo(s) já estavam no catálogo)."
+                   if ja_existiam else "."))
+            self._planos = []
+            self._terminar()
+            return
+
+        self.meio.pack_forget()
+        self.barra.master.pack_forget()
+
+        for botao in (self.btn_pausar, self.btn_pular, self.btn_revisar):
+            botao.pack_forget()
+
+        self.lbl_status.configure(
+            text="Marque o que entra no catálogo. Os arquivos originais não "
+                 "são movidos, renomeados nem apagados."
+            + (f" {ja_existiam} arquivo(s) já cadastrados foram deixados de lado."
+               if ja_existiam else ""))
+
+        painel = ttk.Frame(self.corpo, style="Escuro.TFrame")
+        painel.pack(fill="both", expand=True, before=self.rodape)
+        self.painel_resumo = painel
+        tk.Label(
+            painel, text=f"Encontrado em «{nome_pasta}»:", bg=FUNDO_CARD,
+            fg="white", font=("Segoe UI", 12, "bold")
+        ).pack(anchor="w", pady=(4, 10))
+
+        linha = ttk.Frame(painel, style="Escuro.TFrame")
+        linha.pack(anchor="w", fill="x")
+        self._cartoes = {}
+
+        for categoria, rotulo, icone, descricao, padrao in TIPOS_BIBLIOTECA:
+            qtd = contagem.get(categoria, 0)
+            var = tk.BooleanVar(value=padrao and qtd > 0)
+            self.vars_tipo[categoria] = var
+            cartao = tk.Frame(
+                linha, bg="#1c1c1c", width=px(196), height=px(140),
+                highlightthickness=px(3), cursor="hand2" if qtd else "")
+            cartao.pack(side="left", padx=(0, px(14)))
+            cartao.pack_propagate(False)
+            topo = tk.Frame(cartao, bg="#1c1c1c")
+            topo.pack(fill="x", padx=px(12), pady=(px(10), 0))
+            lbl_icone = tk.Label(topo, text=icone, bg="#1c1c1c",
+                                 font=("Segoe UI Symbol", 20, "bold"))
+            lbl_icone.pack(side="left")
+            lbl_marca = tk.Label(topo, bg="#1c1c1c", font=("Segoe UI Symbol", 15))
+            lbl_marca.pack(side="right")
+            lbl_nome = tk.Label(cartao, text=rotulo, bg="#1c1c1c", fg="white",
+                                font=("Segoe UI", 13, "bold"), anchor="w")
+            lbl_nome.pack(fill="x", padx=px(12), pady=(px(8), 0))
+            lbl_desc = tk.Label(cartao, text=descricao, bg="#1c1c1c",
+                                fg=COR_APAGADA, font=("Segoe UI", 8), anchor="w")
+            lbl_desc.pack(fill="x", padx=px(12))
+            lbl_qtd = tk.Label(cartao, text=f"{qtd} arquivo(s)", bg="#1c1c1c",
+                               font=("Segoe UI", 10, "bold"), anchor="w")
+            lbl_qtd.pack(fill="x", padx=px(12), pady=(px(4), 0))
+            self._cartoes[categoria] = (cartao, lbl_icone, lbl_marca, lbl_qtd, qtd)
+
+            if qtd:
+                for widget in (cartao, topo, lbl_icone, lbl_marca, lbl_nome,
+                               lbl_desc, lbl_qtd):
+                    widget.bind("<Button-1>",
+                                lambda e, c=categoria: self._alternar_tipo(c))
+
+        if contagem.get("Imagens") and not self.vars_tipo["Imagens"].get():
+            tk.Label(
+                painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 9),
+                text="Imagens vêm desmarcadas porque costumam ser capas e "
+                     "fotos soltas. Clique no cartão para incluir."
+            ).pack(anchor="w", pady=(px(8), 0))
+
+        if intrusos:
+            tk.Label(
+                painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 10),
+                text="Separados automaticamente (tipo diferente do resto da pasta):"
+            ).pack(anchor="w", pady=(px(16), px(6)))
+            lista = ttk.Frame(painel, style="Escuro.TFrame")
+            lista.pack(fill="x")
+            limite = 6
+
+            for i, (arquivo, motivo) in enumerate(intrusos[:limite]):
+                linha_i = tk.Frame(lista, bg="#1c1c1c")
+                linha_i.pack(fill="x", pady=(0, px(6)))
+                textos = tk.Frame(linha_i, bg="#1c1c1c")
+                textos.pack(side="left", fill="x", expand=True,
+                            padx=px(14), pady=px(6))
+                tk.Label(textos, text=arquivo["rel"], bg="#1c1c1c", fg="white",
+                         font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x")
+                tk.Label(textos, text=motivo, bg="#1c1c1c", fg=COR_APAGADA,
+                         font=("Segoe UI", 8), anchor="w").pack(fill="x")
+                botao = ttk.Button(linha_i, text="Incluir", style="Escuro.TButton")
+                botao.configure(command=lambda j=i, b=botao: self._alternar_intruso(j, b))
+                botao.pack(side="right", padx=px(10))
+
+            if len(intrusos) > limite:
+                tk.Label(
+                    painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 9),
+                    text=f"+ {len(intrusos) - limite} outro(s) separado(s) "
+                         "do mesmo jeito."
+                ).pack(anchor="w")
+
+        self.btn_fundo.configure(command=self._comecar)
+        self.btn_cancelar.configure(command=self.destroy)
+        self._atualizar_resumo()
+
+    def _alternar_tipo(self, categoria):
+        var = self.vars_tipo[categoria]
+        var.set(not var.get())
+        self._atualizar_resumo()
+
+    def _alternar_intruso(self, j, botao):
+        if j in self._incluidos:
+            self._incluidos.discard(j)
+            botao.configure(text="Incluir")
+        else:
+            self._incluidos.add(j)
+            botao.configure(text="✓ Incluído")
+
+        self._atualizar_resumo()
+
+    def _arquivos_escolhidos(self):
+        marcados = {c for c, v in self.vars_tipo.items() if v.get()}
+        escolhidos = [a for a in self._arquivos if a["categoria"] in marcados]
+        escolhidos += [a for j, (a, _) in enumerate(self._intrusos)
+                       if j in self._incluidos]
+        return escolhidos
+
+    def _atualizar_resumo(self):
+        for categoria, (cartao, icone, marca, qtd_lbl, qtd) in self._cartoes.items():
+            ligado = self.vars_tipo[categoria].get()
+            cor = COR_DESTAQUE if ligado else "#333333"
+            cartao.configure(highlightbackground=cor, highlightcolor=cor)
+            icone.configure(fg=COR_DESTAQUE if ligado else COR_APAGADA)
+            marca.configure(text="☑" if ligado else "☐",
+                            fg="white" if ligado else COR_APAGADA)
+            qtd_lbl.configure(fg="white" if ligado else COR_APAGADA)
+
+        total = len(self._arquivos_escolhidos())
+        self.btn_fundo.configure(
+            text=f"Importar {total} arquivo(s)",
+            state="normal" if total else "disabled")
+
+    def _comecar(self):
+        escolhidos = self._arquivos_escolhidos()
+
+        if not escolhidos:
+            return
+
+        self.painel_resumo.destroy()
+        self.barra.master.pack(fill="x", pady=(0, 10), before=self.meio_ancora)
+        self.meio.pack(fill="both", expand=True, before=self.rodape)
+        self.btn_pausar.pack(side="left", before=self.btn_cancelar)
+        self.btn_pular.pack(side="left", padx=(px(40), 0), after=self.btn_cancelar)
+        self.btn_revisar.pack(side="left", padx=(8, 0), after=self.btn_pular)
+        self.btn_cancelar.configure(command=self._cancelar)
+        self.btn_fundo.configure(text="Rodar em 2º plano", state="normal",
+                                 command=self._alternar_segundo_plano)
+        self.lbl_status.configure(text="Organizando os itens…")
+        threading.Thread(
+            target=self._trabalho_planejar,
+            args=(escolhidos, self._raiz, self._catalogo, self._ja_existiam),
+            daemon=True).start()
 
     def _receber_plano(self, planos, ja_existiam):
         self._planos = planos
