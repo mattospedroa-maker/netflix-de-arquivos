@@ -1364,6 +1364,14 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
             todos = list(dict.fromkeys(i for lista in ids.values() for i in lista))
             rotulos = rotulos_wikidata(todos) if todos else {}
 
+            # Gêneros e palavras-chave só em português: sem rótulo em pt,
+            # o inglês («Thriller television series») fica de fora.
+            temas = ids["generos"] + ids["palavras_chave"]
+            em_pt = rotulos_wikidata(temas, ("pt-br", "pt")) if temas else {}
+
+            for item_id in temas:
+                rotulos[item_id] = em_pt.get(item_id, "")
+
             for campo, lista in ids.items():
                 nomes = []
 
