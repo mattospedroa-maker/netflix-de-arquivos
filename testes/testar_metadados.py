@@ -72,5 +72,32 @@ for nome, tipo in CASOS:
         except Exception as erro:
             print(f"- {nome} [{fonte}]: ERRO {erro!r}")
 
+print("\n== Importar biblioteca (pasta de exemplo) ==")
+import tempfile
+with tempfile.TemporaryDirectory() as pasta:
+    for rel in ["Dom Casmurro/Dom Casmurro.pdf", "Interstellar/Interstellar.2014.mkv",
+                "Livros/O Hobbit - J. R. R. Tolkien.epub", "Livros/1984.pdf",
+                "Musicas/Abbey Road/01 Come Together.mp3",
+                "Musicas/Abbey Road/02 Something.mp3",
+                "Breaking Bad/Temporada 1/S01E01.mkv", "video_casamento_tia.mp4"]:
+        caminho = os.path.join(pasta, *rel.split("/"))
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        open(caminho, "w").close()
+    arquivos = na.filtrar_arquivos(
+        na.varrer_pasta(pasta)["arquivos"], na.CATEGORIAS_PADRAO)
+    for plano in na.planejar_biblioteca(arquivos, pasta):
+        time.sleep(2)
+        try:
+            opcoes, melhor = na.buscar_opcoes_item(plano, chaves)
+        except Exception as erro:
+            print(f"- {plano['origem']}: ERRO {erro!r}")
+            continue
+        escolha = opcoes[melhor]["titulo"] if melhor is not None else "(revisar depois)"
+        print(f"- {plano['origem']} -> busca «{plano['nome']}» [{plano['tipo']}] "
+              f"=> {escolha}")
+        for o in opcoes:
+            print(f"      {o['porcentagem']:>3}%  {o['titulo']}  ({o.get('fonte')}, "
+                  f"capa: {'sim' if o['miniatura'] else 'não'})")
+
 print(f"\nTotal de palavras-chave encontradas: {total}")
 sys.exit(0 if total else 1)

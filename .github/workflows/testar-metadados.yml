@@ -17,3 +17,8 @@ jobs:
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
         run: python testes/testar_metadados.py
+      - name: Diagnóstico de animes (informativo)
+        continue-on-error: true
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_KEY }}
+        run: python testes/diagnostico_anime.py

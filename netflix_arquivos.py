@@ -894,7 +894,7 @@ TIPOS_CONHECIDOS = {
     "filme": ("filme", "longa", "cinema"),
     "serie": ("serie", "televisao", "minisserie", "telenovela"),
     "desenho": ("desenho", "animacao", "animado", "animada"),
-    "anime": ("anime", "animacao", "japones", "japonesa"),
+    "anime": ("anime", "animacao"),
     "documentario": ("documentario",),
     "novela": ("novela", "telenovela"),
     "livro": ("livro", "romance", "obra", "conto", "literario"),
@@ -964,16 +964,36 @@ def separar_ano(nome):
     return nome, None
 
 
-def analisar_tipo(tipo):
-    """-> (perfil, palavras que devem aparecer na descrição da página)."""
-    palavras = re.findall(r"\w+", normalizar_texto(tipo))
+def chaves_do_tipo(tipo):
+    """'Série de anime' -> ['serie', 'anime'] (tipos conhecidos citados)."""
     chaves = []
 
-    for palavra in palavras:
+    for palavra in re.findall(r"\w+", normalizar_texto(tipo)):
         chave = ALIAS_TIPO.get(palavra, palavra)
 
         if chave in TIPOS_CONHECIDOS and chave not in chaves:
             chaves.append(chave)
+
+    return chaves
+
+
+def eh_tipo_anime(tipo):
+    return "anime" in chaves_do_tipo(tipo)
+
+
+# Tipos de filme/TV: neles, a página de um mangá ou livro de mesmo nome
+# não serve (não tem diretor nem elenco).
+TIPOS_AUDIOVISUAIS = {"filme", "serie", "desenho", "anime", "documentario",
+                      "novela"}
+TERMOS_OBRA_ESCRITA = ("manga", "light novel", "livro", "personagem",
+                       "quadrinhos", "webtoon")
+TERMOS_OBRA_FILMADA = ("anime", "filme", "televisao", "animacao", "longa")
+
+
+def analisar_tipo(tipo):
+    """-> (perfil, palavras que devem aparecer na descrição da página)."""
+    palavras = re.findall(r"\w+", normalizar_texto(tipo))
+    chaves = chaves_do_tipo(tipo)
 
     if not chaves:
         return "audiovisual", {p for p in palavras if len(p) > 3}
@@ -1055,6 +1075,17 @@ def pontuar_candidato(candidato, nome, tipo, ano):
 
         if any(_contem_termo(texto, palavras, t) for t in termos):
             pontos += 3
+
+        # Buscando anime/série/filme, a página do mangá ou do livro
+        # («Death Note: série de mangá») não tem diretor nem elenco.
+        if (
+            TIPOS_AUDIOVISUAIS & set(chaves_do_tipo(tipo))
+            and any(_contem_termo(texto, palavras, t)
+                    for t in TERMOS_OBRA_ESCRITA)
+            and not any(_contem_termo(texto, palavras, t)
+                        for t in TERMOS_OBRA_FILMADA)
+        ):
+            pontos -= 4
 
     if ano and str(ano) in texto:
         pontos += 2
@@ -1174,7 +1205,7 @@ def ids_de_propriedades(claims, propriedades, limite):
     return []
 
 
-def rotulos_wikidata(ids):
+def rotulos_wikidata(ids, idiomas=("pt-br", "pt", "en")):
     """{id: rótulo em pt-br/pt/en}. Itens sem rótulo ficam de fora."""
     rotulos = {}
 
@@ -1182,13 +1213,14 @@ def rotulos_wikidata(ids):
         url = API_WIKIDATA + "?" + urllib.parse.urlencode({
             "action": "wbgetentities", "format": "json",
             "ids": "|".join(ids[i:i + 50]), "props": "labels",
-            "languages": "pt-br|pt|en", "languagefallback": 1,
+            "languages": "|".join(idiomas),
+            **({"languagefallback": 1} if "en" in idiomas else {}),
         })
 
         for qid, entidade in baixar_json(url).get("entities", {}).items():
             labels = entidade.get("labels") or {}
 
-            for idioma in ("pt-br", "pt", "en"):
+            for idioma in idiomas:
                 valor = (labels.get(idioma) or {}).get("value")
 
                 if valor:
@@ -1332,6 +1364,14 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
             todos = list(dict.fromkeys(i for lista in ids.values() for i in lista))
             rotulos = rotulos_wikidata(todos) if todos else {}
 
+            # Gêneros e palavras-chave só em português: sem rótulo em pt,
+            # o inglês («Thriller television series») fica de fora.
+            temas = ids["generos"] + ids["palavras_chave"]
+            em_pt = rotulos_wikidata(temas, ("pt-br", "pt")) if temas else {}
+
+            for item_id in temas:
+                rotulos[item_id] = em_pt.get(item_id, "")
+
             for campo, lista in ids.items():
                 nomes = []
 
@@ -1370,13 +1410,16 @@ def coletar_dados_candidato(candidato, tipo="", somente_sinopse=False):
     return dados
 
 
-def trabalho_coleta(fila, candidato, tipo, somente_sinopse=False):
+def trabalho_coleta(fila, candidato, tipo, somente_sinopse=False,
+                    chaves=None):
     """Roda numa thread: nunca mexe no Tk, só escreve na fila."""
     try:
-        fila.put((
-            "dados",
-            coletar_dados_candidato(candidato, tipo, somente_sinopse)
-        ))
+        if candidato.get("fonte") in (None, FONTE_WIKIPEDIA):
+            dados = coletar_dados_candidato(candidato, tipo, somente_sinopse)
+        else:
+            dados = detalhar_candidato(candidato, tipo, chaves)
+
+        fila.put(("dados", dados))
     except Exception as erro:
         fila.put(("erro", erro))
 
@@ -1478,7 +1521,8 @@ def _tmdb_url(caminho, chaves, **params):
             "TMDB: falta a chave (Dados → 🔑 Chave do TMDB)."
         )
 
-    params.update(api_key=chave, language="pt-BR")
+    params["api_key"] = chave
+    params.setdefault("language", "pt-BR")
     return f"{API_TMDB}{caminho}?" + urllib.parse.urlencode(params)
 
 
@@ -1498,6 +1542,11 @@ def _buscar_tmdb(nome, tipo, chaves):
             "fonte": FONTE_TMDB, "id": r["id"],
             "media_type": r["media_type"],
             "titulo": r.get("title") or r.get("name") or "",
+            "titulo_original": r.get("original_title")
+            or r.get("original_name") or "",
+            "idioma": r.get("original_language") or "",
+            "generos_ids": r.get("genre_ids") or [],
+            "indice": len(resultado) + 1,
             "ano": _ano_de(data), "descricao": (r.get("overview") or "")[:160],
             "capa_url": (IMG_TMDB + r["poster_path"]) if r.get("poster_path")
             else None,
@@ -1507,22 +1556,408 @@ def _buscar_tmdb(nome, tipo, chaves):
     return resultado[:8]
 
 
+GENERO_ANIMACAO_TMDB = 16
+
+
+def eh_anime_tmdb(cand):
+    """Resultado do TMDB que é animação japonesa."""
+    return (
+        cand.get("fonte") == FONTE_TMDB and cand.get("idioma") == "ja"
+        and GENERO_ANIMACAO_TMDB in (cand.get("generos_ids") or [])
+    )
+
+
+def pontuar_tmdb(cand, nome, tipo, ano):
+    """Mesma régua de pontuar_candidato, para resultados do TMDB."""
+    alvo = normalizar_texto(nome)
+    titulos = [normalizar_texto(cand.get("titulo", "")),
+               normalizar_texto(cand.get("titulo_original", ""))]
+    pontos = 1.0  # é sempre um filme ou série de verdade
+
+    if alvo and alvo in titulos:
+        pontos += 2
+    elif alvo and any(alvo in t for t in titulos if t):
+        pontos += 1
+
+    if ano and cand.get("ano") == ano:
+        pontos += 2
+
+    chaves = chaves_do_tipo(tipo)
+
+    if "anime" in chaves:
+        pontos += 3 if eh_anime_tmdb(cand) else -2
+    elif {"serie", "novela"} & set(chaves):
+        pontos += 1 if cand.get("media_type") == "tv" else 0
+    elif "filme" in chaves:
+        pontos += 1 if cand.get("media_type") == "movie" else 0
+
+    return pontos - 0.1 * (cand.get("indice", 1) - 1)
+
+
+def buscar_tmdb_pontuado(nome, tipo, chaves):
+    """Candidatos do TMDB já pontuados, do mais provável ao menos provável."""
+    base, ano = separar_ano(nome)
+    candidatos = _buscar_tmdb(nome, tipo, chaves)
+
+    for cand in candidatos:
+        cand["pontos"] = pontuar_tmdb(cand, base or nome, tipo, ano)
+
+    return sorted(candidatos, key=lambda c: -c["pontos"])[:5]
+
+
+def _diretores_tmdb(creditos):
+    """
+    Diretores. Em séries (aggregate_credits) cada pessoa tem vários
+    trabalhos: «Series Director» vem primeiro, depois quem dirigiu mais
+    episódios.
+    """
+    achados = []
+
+    for p in creditos.get("crew", []):
+        if not p.get("name"):
+            continue
+
+        if "jobs" in p:
+            trabalhos = {j.get("job"): j.get("episode_count") or 0
+                         for j in p.get("jobs") or []}
+            if "Series Director" in trabalhos:
+                achados.append((0, -trabalhos["Series Director"], p))
+            elif "Director" in trabalhos:
+                achados.append((1, -trabalhos["Director"], p))
+        elif p.get("job") == "Director":
+            achados.append((0, 0, p))
+
+    achados.sort(key=lambda a: a[:2])
+
+    # Com diretor-chefe, só ele(s); senão, os que dirigiram mais episódios.
+    if achados and achados[0][0] == 0:
+        achados = [a for a in achados if a[0] == 0]
+
+    return [a[2] for a in achados[:MAX_DIRETORES_AUTO]]
+
+
+_NOMES_LATINOS_TMDB = {}
+
+
+def _tem_escrita_asiatica(texto):
+    return any(ord(c) >= 0x2E80 for c in texto or "")
+
+
+def _eh_grafia_latina(texto):
+    letras = [c for c in texto or "" if c.isalpha()]
+    return bool(letras) and all(ord(c) < 0x250 for c in letras)
+
+
+def _nome_latino_tmdb(pessoa, chaves):
+    """
+    Muita gente da equipe japonesa vem só em kanji. Procura a grafia
+    ocidental nos «também conhecido como» da pessoa; sem ela, fica o
+    nome original.
+    """
+    nome = pessoa.get("name") or ""
+
+    if not _tem_escrita_asiatica(nome) or not pessoa.get("id"):
+        return nome
+
+    if pessoa["id"] not in _NOMES_LATINOS_TMDB:
+        latino = nome
+
+        try:
+            dados = baixar_json(_tmdb_url(
+                f"/person/{pessoa['id']}", chaves, language="en-US"))
+
+            achado = next(
+                (o.strip() for o in dados.get("also_known_as") or []
+                 if _eh_grafia_latina(o)), None)
+
+            if achado is None:
+                # Sem apelido latino: tenta o nome cadastrado em inglês.
+                traducoes = baixar_json(_tmdb_url(
+                    f"/person/{pessoa['id']}/translations", chaves,
+                    language="en-US")).get("translations") or []
+                achado = next(
+                    ((t.get("data") or {}).get("name", "").strip()
+                     for t in traducoes
+                     if t.get("iso_639_1") in ("en", "pt", "es", "fr")
+                     and _eh_grafia_latina((t.get("data") or {}).get("name"))),
+                    None)
+
+            latino = achado or nome
+        except Exception:
+            pass
+
+        _NOMES_LATINOS_TMDB[pessoa["id"]] = latino
+
+    return _NOMES_LATINOS_TMDB[pessoa["id"]]
+
+
+# Gêneros de série que o TMDB não traduz para o português.
+GENEROS_TMDB_PT = {
+    "action & adventure": "Ação e aventura", "sci-fi & fantasy":
+    "Ficção científica e fantasia", "war & politics": "Guerra e política",
+    "kids": "Infantil", "news": "Notícias", "reality": "Reality show",
+    "soap": "Novela", "talk": "Talk show", "action": "Ação",
+    "adventure": "Aventura", "animation": "Animação", "comedy": "Comédia",
+    "crime": "Crime", "documentary": "Documentário", "drama": "Drama",
+    "family": "Família", "fantasy": "Fantasia", "history": "História",
+    "horror": "Terror", "music": "Música", "mystery": "Mistério",
+    "romance": "Romance", "science fiction": "Ficção científica",
+    "thriller": "Suspense", "war": "Guerra", "western": "Faroeste",
+    "tv movie": "Filme para TV",
+}
+
+# Palavras-chave do TMDB (que só existem em inglês) mais comuns.
+# O que não estiver aqui é descartado, para nada entrar em inglês.
+PALAVRAS_TMDB_PT = {
+    # origem da obra
+    "based on manga": "Baseado em mangá", "based on novel or book":
+    "Baseado em livro", "based on novel": "Baseado em livro",
+    "based on comic": "Baseado em quadrinhos", "based on light novel":
+    "Baseado em light novel", "based on video game": "Baseado em videogame",
+    "based on true story": "Baseado em fatos reais", "based on a true story":
+    "Baseado em fatos reais", "based on play or musical": "Baseado em peça",
+    "based on young adult novel": "Baseado em livro juvenil",
+    "based on short story": "Baseado em conto", "based on tv series":
+    "Baseado em série", "based on anime": "Baseado em anime",
+    "based on web manga": "Baseado em mangá", "based on webcomic or webtoon":
+    "Baseado em webtoon", "based on fairy tale": "Baseado em conto de fadas",
+    "based on children's book": "Baseado em livro infantil",
+    "biography": "Biografia", "remake": "Remake", "sequel": "Sequência",
+    "prequel": "Prequela", "reboot": "Reboot", "spin off": "Spin-off",
+    "duringcreditsstinger": "Cena pós-créditos", "aftercreditsstinger":
+    "Cena pós-créditos",
+    # anime e gêneros de nicho
+    "anime": "Anime", "shounen": "Shōnen", "shonen": "Shōnen", "shoujo":
+    "Shōjo", "shojo": "Shōjo", "seinen": "Seinen", "josei": "Josei",
+    "isekai": "Isekai", "mecha": "Mecha", "magical girl": "Garota mágica",
+    "slice of life": "Cotidiano", "harem": "Harém", "samurai": "Samurai",
+    "ninja": "Ninja", "yakuza": "Yakuza", "superhero": "Super-herói",
+    "super power": "Superpoderes", "superpower": "Superpoderes",
+    "martial arts": "Artes marciais", "kung fu": "Kung fu", "sports":
+    "Esporte", "school": "Escola", "high school": "Ensino médio",
+    "school life": "Vida escolar", "coming of age": "Amadurecimento",
+    "dystopia": "Distopia", "post-apocalyptic future": "Pós-apocalipse",
+    "post-apocalyptic": "Pós-apocalipse", "cyberpunk": "Cyberpunk",
+    "steampunk": "Steampunk", "space opera": "Ópera espacial",
+    "time travel": "Viagem no tempo", "parallel world": "Mundo paralelo",
+    "alternate history": "História alternativa", "virtual reality":
+    "Realidade virtual", "artificial intelligence (a.i.)":
+    "Inteligência artificial", "artificial intelligence":
+    "Inteligência artificial", "robot": "Robô", "android": "Androide",
+    "cyborg": "Ciborgue", "alien": "Alienígena", "alien invasion":
+    "Invasão alienígena", "outer space": "Espaço sideral", "space":
+    "Espaço", "spaceship": "Nave espacial", "space travel":
+    "Viagem espacial", "planet": "Planeta", "mars": "Marte",
+    "astronaut": "Astronauta",
+    # fantasia e sobrenatural
+    "magic": "Magia", "witch": "Bruxa", "wizard": "Mago", "sorcerer":
+    "Feiticeiro", "dragon": "Dragão", "demon": "Demônio", "devil": "Diabo",
+    "angel": "Anjo", "god": "Deus", "gods": "Deuses", "mythology":
+    "Mitologia", "greek mythology": "Mitologia grega", "norse mythology":
+    "Mitologia nórdica", "ghost": "Fantasma", "spirit": "Espírito",
+    "supernatural": "Sobrenatural", "supernatural power":
+    "Poder sobrenatural", "vampire": "Vampiro", "werewolf": "Lobisomem",
+    "zombie": "Zumbi", "monster": "Monstro", "giant monster":
+    "Monstro gigante", "kaiju": "Kaiju", "curse": "Maldição", "elves":
+    "Elfos", "elf": "Elfo", "dwarf": "Anão", "fairy": "Fada", "fairy tale":
+    "Conto de fadas", "sword and sorcery": "Espada e feitiçaria",
+    "high fantasy": "Alta fantasia", "dark fantasy": "Fantasia sombria",
+    "medieval": "Medieval", "middle ages": "Idade Média", "knight":
+    "Cavaleiro", "castle": "Castelo", "kingdom": "Reino", "king": "Rei",
+    "queen": "Rainha", "prince": "Príncipe", "princess": "Princesa",
+    "royalty": "Realeza", "royal family": "Família real", "succession":
+    "Sucessão", "throne": "Trono", "empire": "Império", "emperor":
+    "Imperador", "quest": "Jornada", "journey": "Jornada", "adventurer":
+    "Aventureiro", "hero": "Herói", "villain": "Vilão", "sword": "Espada",
+    "shinigami": "Shinigami", "death": "Morte", "afterlife": "Vida após a morte",
+    "reincarnation": "Reencarnação", "immortality": "Imortalidade",
+    "prophecy": "Profecia", "chosen one": "O escolhido", "hell": "Inferno",
+    "heaven": "Céu", "exorcism": "Exorcismo", "possession": "Possessão",
+    "haunted house": "Casa assombrada", "occult": "Ocultismo",
+    "alchemy": "Alquimia", "pirate": "Pirata", "treasure": "Tesouro",
+    "treasure hunt": "Caça ao tesouro", "island": "Ilha", "sea": "Mar",
+    "ocean": "Oceano", "ship": "Navio",
+    # crime, ação e suspense
+    "detective": "Detetive", "police": "Polícia", "investigation":
+    "Investigação", "murder": "Assassinato", "serial killer":
+    "Serial killer", "assassin": "Assassino", "hitman": "Matador de aluguel",
+    "revenge": "Vingança", "heist": "Assalto", "bank robbery":
+    "Assalto a banco", "kidnapping": "Sequestro", "mafia": "Máfia",
+    "gangster": "Gângster", "gang": "Gangue", "drug dealer":
+    "Traficante", "drugs": "Drogas", "prison": "Prisão", "prison escape":
+    "Fuga da prisão", "escape": "Fuga", "spy": "Espião", "espionage":
+    "Espionagem", "secret agent": "Agente secreto", "conspiracy":
+    "Conspiração", "corruption": "Corrupção", "terrorism": "Terrorismo",
+    "hostage": "Refém", "survival": "Sobrevivência", "chase":
+    "Perseguição", "fight": "Luta", "tournament": "Torneio",
+    "competition": "Competição", "mystery": "Mistério", "psychological thriller":
+    "Suspense psicológico", "psychological": "Psicológico", "suspense":
+    "Suspense", "lawyer": "Advogado", "trial": "Julgamento", "court":
+    "Tribunal", "justice": "Justiça", "vigilante": "Justiceiro",
+    "notebook": "Caderno", "genius": "Gênio", "cat and mouse": "Gato e rato",
+    "mind game": "Jogo mental", "death game": "Jogo mortal",
+    # guerra e história
+    "war": "Guerra", "world war ii": "Segunda Guerra Mundial",
+    "world war i": "Primeira Guerra Mundial", "civil war": "Guerra civil",
+    "soldier": "Soldado", "army": "Exército", "military": "Militar",
+    "battle": "Batalha", "rebellion": "Rebelião", "revolution":
+    "Revolução", "historical": "Histórico", "period drama": "Drama de época",
+    "ancient rome": "Roma Antiga", "ancient greece": "Grécia Antiga",
+    "ancient egypt": "Egito Antigo", "feudal japan": "Japão feudal",
+    "edo period": "Período Edo", "19th century": "Século XIX",
+    "20th century": "Século XX", "1980s": "Anos 1980", "1990s": "Anos 1990",
+    "1970s": "Anos 1970", "1960s": "Anos 1960", "politics": "Política",
+    "president": "Presidente", "titan": "Titã", "titans": "Titãs",
+    "giant": "Gigante", "walls": "Muralhas", "humanity": "Humanidade",
+    # relações e sentimentos
+    "friendship": "Amizade", "love": "Amor", "romance": "Romance",
+    "first love": "Primeiro amor", "love triangle": "Triângulo amoroso",
+    "unrequited love": "Amor não correspondido", "forbidden love":
+    "Amor proibido", "marriage": "Casamento", "wedding": "Casamento",
+    "divorce": "Divórcio", "family": "Família", "family relationships":
+    "Relações familiares", "father son relationship": "Pai e filho",
+    "father daughter relationship": "Pai e filha",
+    "mother son relationship": "Mãe e filho",
+    "mother daughter relationship": "Mãe e filha", "brother":
+    "Irmão", "sister": "Irmã", "siblings": "Irmãos", "brothers": "Irmãos",
+    "sibling relationship": "Irmãos", "twins": "Gêmeos", "orphan":
+    "Órfão", "childhood": "Infância", "teenager": "Adolescente",
+    "adolescence": "Adolescência", "loneliness": "Solidão", "grief":
+    "Luto", "loss": "Perda", "betrayal": "Traição", "sacrifice":
+    "Sacrifício", "redemption": "Redenção", "forgiveness": "Perdão",
+    "trauma": "Trauma", "depression": "Depressão", "mental illness":
+    "Doença mental", "suicide": "Suicídio", "bullying": "Bullying",
+    "rivalry": "Rivalidade", "mentor": "Mentor", "teacher": "Professor",
+    "student": "Estudante", "coming out": "Saindo do armário", "lgbt":
+    "LGBT", "gay": "Gay", "lesbian": "Lésbica", "identity": "Identidade",
+    "self-discovery": "Autodescoberta", "hope": "Esperança",
+    "dream": "Sonho", "dreams": "Sonhos", "memory": "Memória",
+    "amnesia": "Amnésia", "disability": "Deficiência", "deaf":
+    "Surdez", "deaf-mute": "Surdo-mudo", "blindness": "Cegueira",
+    "sign language": "Língua de sinais", "illness": "Doença",
+    "cancer": "Câncer", "old age": "Velhice", "aging": "Envelhecimento",
+    "acceptance": "Aceitação", "ambition": "Ambição", "greed": "Ganância",
+    "power": "Poder", "freedom": "Liberdade", "slavery": "Escravidão",
+    "racism": "Racismo", "poverty": "Pobreza", "class differences":
+    "Diferenças sociais", "social issues": "Questões sociais",
+    "religion": "Religião", "faith": "Fé",
+    # lugares e cotidiano
+    "japan": "Japão", "tokyo": "Tóquio", "china": "China", "korea":
+    "Coreia", "new york city": "Nova York", "london, england": "Londres",
+    "paris, france": "Paris", "brazil": "Brasil", "rio de janeiro":
+    "Rio de Janeiro", "small town": "Cidade pequena", "village":
+    "Vilarejo", "city": "Cidade", "forest": "Floresta", "desert":
+    "Deserto", "jungle": "Selva", "mountain": "Montanha", "snow": "Neve",
+    "winter": "Inverno", "summer": "Verão", "christmas": "Natal",
+    "halloween": "Halloween", "road trip": "Viagem de carro", "travel":
+    "Viagem", "hospital": "Hospital", "doctor": "Médico", "nurse":
+    "Enfermeira", "music": "Música", "musical": "Musical", "band":
+    "Banda", "singer": "Cantor", "idol": "Ídolo", "dance": "Dança",
+    "art": "Arte", "artist": "Artista", "painter": "Pintor", "writer":
+    "Escritor", "photography": "Fotografia", "cooking": "Culinária",
+    "food": "Comida", "restaurant": "Restaurante", "chef": "Chef",
+    "business": "Negócios", "office": "Escritório", "workplace":
+    "Trabalho", "money": "Dinheiro", "gambling": "Jogos de azar",
+    "video game": "Videogame", "internet": "Internet", "social media":
+    "Redes sociais", "technology": "Tecnologia", "science": "Ciência",
+    "scientist": "Cientista", "experiment": "Experimento",
+    "genetic engineering": "Engenharia genética", "virus": "Vírus",
+    "pandemic": "Pandemia", "epidemic": "Epidemia", "nature": "Natureza",
+    "animals": "Animais", "animal": "Animal", "dog": "Cachorro", "cat":
+    "Gato", "horse": "Cavalo", "wolf": "Lobo", "dinosaur": "Dinossauro",
+    "shark": "Tubarão", "talking animal": "Animal falante",
+    "anthropomorphism": "Antropomorfismo", "zoo": "Zoológico",
+    "car": "Carro", "racing": "Corrida", "car race": "Corrida de carros",
+    "train": "Trem", "airplane": "Avião", "baseball": "Beisebol",
+    "basketball": "Basquete", "soccer": "Futebol", "football": "Futebol",
+    "volleyball": "Vôlei", "boxing": "Boxe", "tennis": "Tênis",
+    "swimming": "Natação", "wrestling": "Luta livre", "chess": "Xadrez",
+    "comedy": "Comédia", "parody": "Paródia", "satire": "Sátira",
+    "dark comedy": "Comédia sombria", "black comedy": "Comédia sombria",
+    "romantic comedy": "Comédia romântica", "absurd": "Absurdo",
+    "surreal": "Surreal", "nonlinear timeline": "Narrativa não linear",
+    "flashback": "Flashback", "anthology": "Antologia", "mockumentary":
+    "Falso documentário", "found footage": "Found footage",
+    "woman director": "Dirigido por mulher", "female protagonist":
+    "Protagonista feminina", "strong woman": "Mulher forte",
+    "gore": "Gore", "violence": "Violência", "blood": "Sangue",
+    "slasher": "Slasher", "body horror": "Horror corporal",
+    "cult film": "Filme cult", "independent film": "Filme independente",
+    "short film": "Curta-metragem", "silent film": "Filme mudo",
+    "black and white": "Preto e branco", "stop motion": "Stop motion",
+    "cgi": "Animação por computador", "computer animation":
+    "Animação por computador", "hand-drawn animation":
+    "Animação tradicional", "live action and animation":
+    "Live action e animação", "live action remake": "Remake live action",
+    "teen drama": "Drama adolescente", "medical drama": "Drama médico",
+    "legal drama": "Drama jurídico", "crime boss": "Chefão do crime",
+    "underworld": "Submundo", "hacker": "Hacker", "computer": "Computador",
+}
+
+
+def traduzir_genero_tmdb(nome):
+    return GENEROS_TMDB_PT.get(normalizar_texto(nome), nome)
+
+
+def traduzir_palavras_tmdb(palavras):
+    """Palavras-chave do TMDB em português; as sem tradução saem."""
+    return [PALAVRAS_TMDB_PT[normalizar_texto(p)] for p in palavras
+            if normalizar_texto(p) in PALAVRAS_TMDB_PT]
+
+
+def palavras_chave_wikidata(qid):
+    """Temas da obra no Wikidata, só com rótulo em português."""
+    url = API_WIKIDATA + "?" + urllib.parse.urlencode({
+        "action": "wbgetentities", "format": "json", "ids": qid,
+        "props": "claims",
+    })
+    claims = baixar_json(url).get("entities", {}).get(qid, {}).get(
+        "claims", {})
+    ids = []
+
+    # Junta todas as propriedades de tema (assunto, cenário, época).
+    for prop in PERFIS_PROPRIEDADES["audiovisual"]["palavras"]:
+        ids += ids_de_propriedades(claims, (prop,), MAX_PALAVRAS_CHAVE_AUTO)
+
+    ids = list(dict.fromkeys(ids))
+    rotulos = rotulos_wikidata(ids, ("pt-br", "pt")) if ids else {}
+    return [rotulos[i] for i in ids if rotulos.get(i)]
+
+
 def _detalhar_tmdb(cand, tipo, chaves):
+    caminho = f"/{cand['media_type']}/{cand['id']}"
+    eh_serie = cand["media_type"] == "tv"
     d = baixar_json(_tmdb_url(
-        f"/{cand['media_type']}/{cand['id']}", chaves,
-        append_to_response="credits,keywords"
+        caminho, chaves,
+        append_to_response=("aggregate_credits,keywords,external_ids"
+                            if eh_serie else "credits,keywords,external_ids")
     ))
     dados = _dados_vazios(cand["titulo"])
     dados["sinopse"] = (d.get("overview") or "").strip()
-    dados["generos"] = [g["name"] for g in d.get("genres", []) if g.get("name")]
-    creditos = d.get("credits") or {}
+
+    if not dados["sinopse"]:
+        # Muito anime não tem sinopse em português no TMDB: usa a inglesa.
+        try:
+            dados["sinopse"] = (baixar_json(_tmdb_url(
+                caminho, chaves, language="en-US")).get("overview") or ""
+            ).strip()
+        except Exception as erro:
+            dados["erros"].append(f"sinopse: {erro}")
+
+    # Alguns gêneros de série o TMDB não traduz («Sci-Fi & Fantasy»).
+    dados["generos"] = list(dict.fromkeys(
+        traduzir_genero_tmdb(g["name"]) for g in d.get("genres", [])
+        if g.get("name")))
+    creditos = d.get("aggregate_credits") or d.get("credits") or {}
+    elenco = sorted(creditos.get("cast", []),
+                    key=lambda p: p.get("order", 999))
     dados["participantes"] = [
-        _limpar_rotulo(p["name"]) for p in creditos.get("cast", [])[:10]
-        if p.get("name")
+        _limpar_rotulo(_nome_latino_tmdb(p, chaves))
+        for p in elenco[:MAX_PARTICIPANTES_AUTO] if p.get("name")
     ]
     diretores = [
-        _limpar_rotulo(p["name"]) for p in creditos.get("crew", [])
-        if p.get("job") == "Director" and p.get("name")
+        _limpar_rotulo(_nome_latino_tmdb(p, chaves))
+        for p in _diretores_tmdb(creditos)
     ] or [
         _limpar_rotulo(p["name"]) for p in d.get("created_by", [])
         if p.get("name")
@@ -1532,10 +1967,22 @@ def _detalhar_tmdb(cand, tipo, chaves):
         _limpar_rotulo(p["name"]) for p in d.get("production_companies", [])
         if p.get("name")
     ]
+    # Palavras-chave do TMDB só existem em inglês: primeiro os temas do
+    # Wikidata (em português), depois as do TMDB que a tabela traduz.
     palavras = d.get("keywords") or {}
+    do_wikidata = []
+    qid = (d.get("external_ids") or {}).get("wikidata_id")
+
+    if qid:
+        try:
+            do_wikidata = palavras_chave_wikidata(qid)
+        except Exception as erro:
+            dados["erros"].append(f"wikidata: {erro}")
+
     dados["palavras_chave"] = limpar_palavras_chave(
-        [k.get("name", "") for k in
-         (palavras.get("keywords") or palavras.get("results") or [])],
+        do_wikidata + traduzir_palavras_tmdb(
+            [k.get("name", "") for k in
+             (palavras.get("keywords") or palavras.get("results") or [])]),
         dados["generos"])
     _baixar_capa(cand.get("capa_url"), dados)
     return dados
@@ -5722,6 +6169,1460 @@ def pedir_texto(janela, titulo, rotulo, inicial=""):
 
 
 # ---------- Importação de pasta ----------
+
+# ---------- Importar biblioteca: uma pasta com várias mídias diferentes ----------
+
+COLECAO_REVISAR = "Revisar depois"
+SEGUNDOS_ESCOLHA_AUTO = 3          # tempo para trocar a opção antes de seguir
+MIN_PONTOS_CONFIANCA = 2.0         # abaixo disso o item vai para «Revisar depois»
+_SEPARADOR_AUTOR = re.compile(r"\s+[-–—]\s+")
+_COLCHETES = re.compile(r"\[[^\]]*\]|\{[^}]*\}")
+
+
+def titulo_de_nome(nome, eh_arquivo=True):
+    """
+    Nome de arquivo/pasta -> (título para busca, dica de autor).
+    «Dom Casmurro - Machado de Assis.pdf» -> ("Dom Casmurro", "Machado de Assis")
+    «Cidade.de.Deus.2002.1080p.mkv» -> ("Cidade de Deus (2002)", "")
+    """
+    texto = os.path.splitext(nome)[0] if eh_arquivo else nome
+    texto = _COLCHETES.sub(" ", texto)
+
+    if " " not in texto.strip():
+        texto = texto.replace(".", " ").replace("_", " ")
+    else:
+        texto = texto.replace("_", " ")
+
+    texto = _RUIDO_NOME.sub("", texto)
+    ano = None
+    achado = re.search(r"[\s(\[]((?:19|20)\d{2})[)\]]?\s*$", texto)
+
+    if achado:
+        ano = achado.group(1)
+        texto = texto[:achado.start()]
+
+    texto = re.sub(r"^\s*\d{1,3}\s*[-._)]\s+", "", texto)   # «01 - Nome»
+    autor = ""
+    partes = _SEPARADOR_AUTOR.split(texto.strip(), maxsplit=1)
+
+    if (
+        len(partes) == 2 and partes[0].strip() and partes[1].strip()
+        and not re.fullmatch(r"[\d\s.]+", partes[1])
+    ):
+        texto, autor = partes[0], partes[1]
+
+    texto = re.sub(r"\s+[-–—]\s*\d{1,4}\s*$", "", texto)
+    texto = " ".join(re.sub(r"[\s._\-–—:]+$", "", texto).split())
+    autor = " ".join(autor.split())
+
+    if not texto:
+        texto = " ".join((os.path.splitext(nome)[0] if eh_arquivo else nome)
+                         .replace("_", " ").split())
+
+    return (f"{texto} ({ano})" if ano else texto), autor
+
+
+# «[Grupo] Nome - 012 [1080p].mkv»: jeito típico de nomear episódio de anime.
+_NOME_FANSUB = re.compile(r"^\[(?!\d{4}\])[^\]]+\].*?\s-\s\d{2,4}(?:v\d)?\b")
+
+
+def tipo_sugerido_para(arquivos):
+    """Tipo do item pelo conteúdo: vídeos, áudios ou documentos."""
+    contagem = {}
+
+    for arquivo in arquivos:
+        contagem[arquivo["categoria"]] = contagem.get(arquivo["categoria"], 0) + 1
+
+    if not contagem:
+        return ""
+
+    principal = max(contagem, key=contagem.get)
+    quantos = contagem[principal]
+
+    if principal == "Vídeos":
+        fansub = sum(1 for a in arquivos if a["categoria"] == "Vídeos"
+                     and _NOME_FANSUB.search(a["nome"]))
+
+        if fansub and fansub >= quantos / 2:
+            return "Anime"
+
+        em_temporada = any(
+            detectar_temporada_pasta(parte) is not None
+            for a in arquivos for parte in (a["pasta_rel"] or "").split("/")
+        ) or any(detectar_episodio(a["nome"])[0] is not None for a in arquivos)
+
+        if em_temporada:
+            return "Série"
+
+        com_episodio = sum(
+            1 for a in arquivos
+            if a["categoria"] == "Vídeos"
+            and detectar_episodio(a["nome"])[1] is not None
+        )
+        return "Série" if quantos >= 2 and com_episodio >= max(2, quantos // 2) \
+            else ("Série" if quantos >= MIN_VIDEOS_ROTULO_EPISODIO else "Filme")
+
+    if principal == "Áudio":
+        return "Álbum musical" if quantos >= 2 else "Música"
+
+    if principal == "Documentos":
+        exts = {os.path.splitext(a["nome"])[1].lower() for a in arquivos}
+        return "História em quadrinhos" if exts & {".cbz", ".cbr"} else "Livro"
+
+    return ""
+
+
+_NOMES_DE_CATEGORIA = {
+    "midias", "media", "videos", "downloads", "documentos", "outros",
+    "biblioteca", "acervo", "colecao", "filmes", "series", "livros",
+    "musicas", "albuns", "animes", "desenhos", "documentarios", "novelas",
+    "mangas", "quadrinhos", "hqs", "jogos", "cursos", "ebooks", "audiolivros",
+    "movies", "tv", "shows", "books", "music", "comics",
+}
+
+
+def eh_nome_de_categoria(nome):
+    """«Livros», «Filmes», «Músicas»...: pasta que agrupa obras, não uma obra."""
+    palavras = re.findall(r"\w+", normalizar_texto(nome))
+    return bool(palavras) and all(
+        p in _NOMES_DE_CATEGORIA or p in ALIAS_TIPO or p in TIPOS_CONHECIDOS
+        or p in ("de", "e", "meus", "minhas", "my")
+        for p in palavras
+    ) and any(p not in ("de", "e", "meus", "minhas", "my") for p in palavras)
+
+
+def _parece_um_item_so(arquivos):
+    """
+    True se os arquivos são partes de UMA obra (episódios, faixas, volumes,
+    «parte 1/2»...). False se parecem obras diferentes lado a lado.
+    """
+    if len(arquivos) <= 1:
+        return True
+
+    # Vários áudios numa pasta quase sempre são faixas de um álbum.
+    audios = sum(1 for a in arquivos if a["categoria"] == "Áudio")
+
+    if audios >= max(2, len(arquivos) * 0.6):
+        return True
+
+    numerados = sum(
+        1 for a in arquivos
+        if detectar_episodio(a["nome"])[1] is not None
+        or re.match(r"\s*\d{1,3}\b", a["nome"])
+    )
+
+    if numerados >= max(2, len(arquivos) // 2):
+        return True
+
+    nomes = [
+        normalizar_texto(re.sub(r"\d+", " ", os.path.splitext(a["nome"])[0]))
+        for a in arquivos
+    ]
+    prefixo = os.path.commonprefix(nomes).strip()
+    menor = min(len(n) for n in nomes) or 1
+    return len(prefixo) >= 0.6 * menor and len(prefixo) >= 4
+
+
+def planejar_biblioteca(arquivos, raiz):
+    """
+    Divide os arquivos de uma pasta em itens do catálogo, sem tocar no disco.
+
+    - cada arquivo solto na pasta escolhida vira um item;
+    - cada subpasta vira um item, com os arquivos dela como episódios,
+      faixas ou partes (temporadas viram grupos);
+    - uma subpasta «de categoria» (Livros/, Filmes/...) com obras
+      diferentes dentro é aberta: cada obra dela vira um item.
+
+    Devolve [{"nome", "autor", "tipo", "grupos", "origem", "caminhos"}].
+    """
+    def arvore(lista, prefixo):
+        """(arquivos diretos, {subpasta: arquivos}) relativos a `prefixo`."""
+        diretos, subpastas = [], {}
+
+        for arquivo in lista:
+            rel = arquivo["pasta_rel"]
+            resto = rel[len(prefixo):].lstrip("/") if prefixo else rel
+
+            if not resto:
+                diretos.append(arquivo)
+            else:
+                subpastas.setdefault(resto.split("/")[0], []).append(arquivo)
+
+        return diretos, subpastas
+
+    def relativo(lista, prefixo):
+        saida = []
+
+        for arquivo in lista:
+            copia = dict(arquivo)
+            rel = arquivo["pasta_rel"]
+            copia["pasta_rel"] = rel[len(prefixo):].lstrip("/")
+            saida.append(copia)
+
+        return saida
+
+    def item(nome, lista, prefixo, eh_arquivo):
+        titulo, autor = titulo_de_nome(nome, eh_arquivo)
+        pasta_item = prefixo if eh_arquivo else (
+            f"{prefixo}/{nome}" if prefixo else nome)
+        linhas, ordem, _ = montar_linhas_importacao(
+            relativo(lista, pasta_item))
+        grupos = agrupar_linhas(linhas, ordem)
+
+        if not grupos:
+            return None
+
+        return {
+            "nome": titulo, "autor": autor, "tipo": tipo_sugerido_para(lista),
+            "grupos": grupos,
+            "origem": (f"{prefixo}/" if prefixo else "") + nome,
+            "caminhos": [c for _, arqs in grupos for _, c in arqs],
+        }
+
+    planos = []
+
+    def abrir(lista, prefixo, nivel):
+        diretos, subpastas = arvore(lista, prefixo)
+
+        for arquivo in diretos:
+            plano = item(arquivo["nome"], [arquivo], prefixo, True)
+
+            if plano:
+                planos.append(plano)
+
+        for nome in sorted(subpastas, key=chave_natural):
+            conteudo = subpastas[nome]
+            caminho = f"{prefixo}/{nome}" if prefixo else nome
+            sub_diretos, sub_pastas = arvore(conteudo, caminho)
+            temporadas = [
+                s for s in sub_pastas if detectar_temporada_pasta(s) is not None
+            ]
+
+            eh_categoria = nivel < 4 and not temporadas and (
+                eh_nome_de_categoria(nome)
+                or (sub_pastas and not sub_diretos)
+                or (not sub_pastas and not _parece_um_item_so(sub_diretos))
+            )
+
+            if eh_categoria:
+                abrir(conteudo, caminho, nivel + 1)
+            else:
+                plano = item(nome, conteudo, prefixo, False)
+
+                if plano:
+                    planos.append(plano)
+
+    abrir(arquivos, "", 0)
+    return planos
+
+
+class CatalogoExistente:
+    """
+    Retrato do que já está no catálogo, para não cadastrar a mesma obra de
+    novo. Montado na thread principal (lê o banco); as consultas podem
+    rodar em qualquer thread. Três níveis, do mais ao menos certeiro:
+    o mesmo caminho, o mesmo arquivo (nome + tamanho, mesmo que esteja em
+    outra pasta ou outro disco) e o mesmo título (com ano e tipo).
+    """
+
+    def __init__(self, db):
+        self.caminhos = {}       # caminho normalizado -> (id, nome)
+        self.arquivos = []       # (nome do arquivo, caminho, id, nome do item)
+        self.titulos = {}        # chave do título -> [(id, nome, ano, perfil)]
+        self._assinaturas = None
+
+        for item_id, nome, texto, tipo in db.conn.execute(
+            "SELECT id, nome, arquivos, tipo FROM itens"
+        ):
+            chave, ano = chave_titulo(nome)
+            perfil = analisar_tipo(tipo or "")[0] if tipo else None
+
+            if chave:
+                self.titulos.setdefault(chave, []).append(
+                    (item_id, nome, ano, perfil))
+
+            for _, arquivos in decodificar_grupos(texto):
+                for _, caminho in arquivos:
+                    try:
+                        self.caminhos.setdefault(
+                            normalizar_caminho_local(caminho), (item_id, nome))
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+
+                    self.arquivos.append(
+                        (os.path.basename(caminho).casefold(), caminho,
+                         item_id, nome))
+
+    def _montar_assinaturas(self):
+        """(nome, tamanho) dos arquivos cadastrados; ausentes ficam de fora."""
+        self._assinaturas = {}
+
+        for nome_arq, caminho, item_id, nome in self.arquivos:
+            try:
+                tamanho = os.path.getsize(caminho)
+            except OSError:
+                continue
+
+            if tamanho > 0:
+                self._assinaturas.setdefault(
+                    (nome_arq, tamanho), (item_id, nome))
+
+    def item_do_arquivo(self, arquivo):
+        """(id, nome) do item que já tem esse arquivo, ou None."""
+        try:
+            chave = normalizar_caminho_local(arquivo["caminho"])
+        except (OSError, ValueError, RuntimeError):
+            chave = arquivo["caminho"]
+
+        if chave in self.caminhos:
+            return self.caminhos[chave]
+
+        if not arquivo.get("tamanho"):
+            return None
+
+        if self._assinaturas is None:
+            self._montar_assinaturas()
+
+        return self._assinaturas.get(
+            (arquivo["nome"].casefold(), arquivo["tamanho"]))
+
+    def item_com_titulo(self, nome, tipo=""):
+        """
+        (id, nome) de um item com o mesmo título. Anos diferentes, ou tipos
+        de família diferente (livro x filme), são obras diferentes.
+        """
+        chave, ano = chave_titulo(nome)
+        perfil = analisar_tipo(tipo)[0] if tipo else None
+
+        for item_id, existente, ano_item, perfil_item in self.titulos.get(chave, []):
+            if ano and ano_item and ano != ano_item:
+                continue
+
+            if perfil and perfil_item and perfil != perfil_item:
+                continue
+
+            return item_id, existente
+
+        return None
+
+    def registrar(self, item_id, nome, tipo, caminhos):
+        """Inclui um item recém-cadastrado (evita repetir na mesma importação)."""
+        chave, ano = chave_titulo(nome)
+        perfil = analisar_tipo(tipo or "")[0] if tipo else None
+
+        if chave:
+            self.titulos.setdefault(chave, []).append((item_id, nome, ano, perfil))
+
+        for caminho in caminhos:
+            try:
+                self.caminhos[normalizar_caminho_local(caminho)] = (item_id, nome)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+
+TIPOS_BIBLIOTECA = (
+    # (categoria interna, rótulo, ícone, descrição, marcado por padrão)
+    ("Vídeos", "Vídeos", "▶", "filmes, séries", True),
+    ("Áudio", "Áudio", "♪", "músicas, álbuns", True),
+    ("Documentos", "Textos", "❏", "livros, PDFs, HQs", True),
+    ("Imagens", "Imagens", "▣", "fotos, artes", False),
+)
+_ROTULO_TIPO = {c: r.lower() for c, r, _, _, _ in TIPOS_BIBLIOTECA}
+_ROTULO_TIPO_SING = {"Vídeos": "vídeo", "Áudio": "áudio",
+                     "Documentos": "texto", "Imagens": "imagem"}
+
+
+def separar_intrusos(arquivos):
+    """
+    Acha arquivos de um tipo diferente do resto da pasta onde estão (um
+    vídeo salvo sem querer na pasta de um livro, a capa .jpg de um álbum).
+    O tipo «da pasta» é o mais frequente; um arquivo com o nome parecido
+    com o da pasta conta mais (desempata «Dom Casmurro.pdf» x «video.mp4»).
+    A pasta escolhida em si (arquivos soltos) nunca é analisada.
+
+    Devolve (normais, intrusos), com intrusos = [(arquivo, motivo)].
+    """
+    por_pasta = {}
+
+    for arquivo in arquivos:
+        por_pasta.setdefault(arquivo["pasta_rel"], []).append(arquivo)
+
+    intrusos_ids = {}
+
+    for pasta, lista in por_pasta.items():
+        if not pasta:
+            continue
+
+        nome_pasta = normalizar_texto(re.sub(r"[\W_]+", " ", pasta.split("/")[-1]))
+        contagem, pontos = {}, {}
+
+        for arquivo in lista:
+            cat = arquivo["categoria"]
+            contagem[cat] = contagem.get(cat, 0) + 1
+            stem = normalizar_texto(re.sub(
+                r"[\W_]+", " ", os.path.splitext(arquivo["nome"])[0]))
+            parecido = len(nome_pasta) >= 3 and (
+                nome_pasta in stem or (len(stem) >= 3 and stem in nome_pasta))
+            pontos[cat] = pontos.get(cat, 0) + 1 + (2 if parecido else 0)
+
+        if len(contagem) < 2:
+            continue
+
+        sem_imagens = {c: p for c, p in pontos.items() if c != "Imagens"}
+        dominante = max(sem_imagens or pontos, key=(sem_imagens or pontos).get)
+        eh_temporada = detectar_temporada_pasta(pasta.split("/")[-1]) is not None
+        tipo_pasta = {
+            "Vídeos": "série" if eh_temporada or contagem[dominante] >= 3
+            else "filme",
+            "Áudio": "álbum" if contagem[dominante] >= 2 else "música",
+            "Documentos": "livro",
+            "Imagens": "imagens",
+        }.get(dominante, dominante.lower())
+
+        for arquivo in lista:
+            cat = arquivo["categoria"]
+
+            if cat == dominante:
+                continue
+
+            pouco = contagem[cat] <= max(1, contagem[dominante] * 0.34)
+
+            if cat == "Imagens" or (pouco and pontos[dominante] > pontos[cat]):
+                motivo = (f"{_ROTULO_TIPO_SING.get(cat, cat.lower())} numa "
+                          f"pasta de {tipo_pasta}")
+                intrusos_ids[id(arquivo)] = motivo
+
+    normais = [a for a in arquivos if id(a) not in intrusos_ids]
+    intrusos = [(a, intrusos_ids[id(a)]) for a in arquivos if id(a) in intrusos_ids]
+    return normais, intrusos
+
+
+def pontos_para_porcentagem(pontos):
+    """Pontuação interna da busca -> «confiança» mostrada na tela."""
+    return int(max(5, min(99, round((pontos or 0) / 7 * 100))))
+
+
+def buscar_opcoes_item(plano, chaves=None, cancelamento=None):
+    """
+    Opções para um item planejado (pode rodar numa thread).
+    Devolve (opções até 3, índice da melhor ou None). Cada opção ganha
+    «porcentagem» e «miniatura» (bytes da capa reduzida, se houver).
+    """
+    tipo = plano.get("tipo", "")
+    nome = plano["nome"]
+    fontes = [FONTE_WIKIPEDIA]
+    perfil, _ = analisar_tipo(tipo)
+
+    if perfil == "livro":
+        fontes.append(FONTE_OPENLIBRARY)
+
+    if (chaves or {}).get(FONTE_TMDB) and perfil == "audiovisual":
+        fontes.append(FONTE_TMDB)
+
+    candidatos, _ = buscar_em_fontes(nome, tipo, fontes, chaves, cancelamento)
+    base, ano = separar_ano(nome)
+    autor = normalizar_texto(plano.get("autor", ""))
+
+    for cand in candidatos:
+        if cand.get("fonte") == FONTE_TMDB:
+            cand["pontos"] = pontuar_tmdb(cand, base, tipo, ano)
+        elif cand.get("fonte") != FONTE_WIKIPEDIA:
+            # Outras fontes não pontuam: usa a mesma régua do título.
+            cand["pontos"] = pontuar_candidato(
+                dict(cand, descricao=f"{cand.get('descricao', '')} {tipo}"),
+                base, tipo, ano)
+
+        if autor and autor in normalizar_texto(cand.get("descricao", "")):
+            cand["pontos"] = cand.get("pontos", 0) + 2
+
+    candidatos.sort(key=lambda c: -c.get("pontos", 0))
+    opcoes, vistos = [], set()
+
+    for cand in candidatos:
+        chave = normalizar_texto(cand.get("titulo", ""))
+
+        if chave and chave not in vistos:
+            vistos.add(chave)
+            opcoes.append(cand)
+
+        if len(opcoes) == 3:
+            break
+
+    for opcao in opcoes:
+        opcao["porcentagem"] = pontos_para_porcentagem(opcao.get("pontos"))
+        opcao["miniatura"] = None
+
+        if opcao.get("capa_url") and not (
+            cancelamento is not None and cancelamento.is_set()
+        ):
+            try:
+                conteudo = _requisitar(opcao["capa_url"], 15, MAX_BYTES_CAPA)
+
+                if _imagem_valida(conteudo):
+                    opcao["miniatura"] = conteudo
+            except Exception:
+                pass
+
+    melhor = 0 if opcoes and opcoes[0].get("pontos", 0) >= MIN_PONTOS_CONFIANCA \
+        else None
+    return opcoes, melhor
+
+
+def titulo_limpo_da_opcao(opcao, nome_original):
+    """«Interestelar (filme)» -> «Interestelar»; mantém o ano do arquivo."""
+    titulo = re.sub(r"\s*\([^)]*\)\s*$", "", opcao.get("titulo", "")).strip()
+    return titulo or nome_original
+
+
+class JanelaImportarBiblioteca(tk.Toplevel):
+    """
+    Importa uma pasta com várias mídias diferentes: cada subpasta ou arquivo
+    solto vira um item, com capa, título, gêneros etc. buscados sozinhos.
+
+    À esquerda fica a fila; à direita, o arquivo atual e até 3 opções
+    encontradas, com a melhor já escolhida. Depois de alguns segundos o app
+    segue sozinho; um clique numa capa troca a escolha. O que não tiver uma
+    opção confiável é cadastrado só com o nome e entra na coleção
+    «Revisar depois». Em 2º plano a janela vira uma faixa compacta e não
+    espera ninguém. Só LÊ o disco: nada é movido, renomeado ou apagado.
+    """
+
+    TAM_OPCAO = (150, 215)
+    COR_OK = "#46be64"
+    COR_ATENCAO = COR_ULTIMO_ARQUIVO
+    COR_FUNDO_LISTA = "#1c1c1c"
+
+    def __init__(self, master, db, ao_terminar, pasta_inicial=None):
+        super().__init__(master)
+        configurar_tema_escuro(self)
+        self.configure(bg=FUNDO_CARD)
+        self.db = db
+        self.ao_terminar = ao_terminar
+        self._fila = queue.Queue()
+        self._cancelamento = threading.Event()
+        self._chaves = chaves_de_api(db)
+        self._planos = []
+        self._idx = -1
+        self._opcoes = []
+        self._escolha = None
+        self._dados = {}             # índice da opção -> dados detalhados
+        self._buscando_dados = set()
+        self._esperando_dados = False
+        self._restante = 0
+        self._job_contagem = None
+        self._pausado = False
+        self._segundo_plano = False
+        self._terminado = False
+        self._fotos = []
+        self._colecao_revisar = None
+        self._ultima_atualizacao = 0.0
+        self._contagem = {"novos": 0, "revisar": 0, "pulados": 0,
+                          "ja_existiam": 0, "no_catalogo": 0, "erros": 0}
+
+        self.title("Importar biblioteca")
+        self.geometry(px_geo("1000x640"))
+        self.minsize(px(760), px(520))
+        self.protocol("WM_DELETE_WINDOW", self._cancelar)
+        self.bind("<Destroy>", self._ao_destruir, add="+")
+
+        self._montar()
+        centralizar_janela(self, master)
+
+        pasta = pasta_inicial or filedialog.askdirectory(
+            parent=self, title="Escolha a pasta da sua biblioteca")
+
+        if not pasta:
+            self.destroy()
+            return
+
+        self._raiz = os.path.abspath(pasta)
+        self.lbl_status.configure(
+            text=f"Analisando «{os.path.basename(self._raiz) or self._raiz}»…")
+        self._catalogo = CatalogoExistente(self.db)
+        threading.Thread(
+            target=self._trabalho_varrer, args=(self._raiz, self._catalogo),
+            daemon=True).start()
+        self.after(80, self._ler_fila)
+
+    # ----- montagem -----
+
+    def _montar(self):
+        corpo = ttk.Frame(self, padding=14, style="Escuro.TFrame")
+        corpo.pack(fill="both", expand=True)
+        self.corpo = corpo
+
+        topo = ttk.Frame(corpo, style="Escuro.TFrame")
+        topo.pack(fill="x")
+        self.lbl_titulo = ttk.Label(
+            topo, text="Importar biblioteca", style="EscuroTitulo.TLabel")
+        self.lbl_titulo.pack(side="left")
+        self.lbl_status = ttk.Label(
+            corpo, style="EscuroCinza.TLabel", wraplength=px(900),
+            text="Cada subpasta ou arquivo solto vira um item. Os arquivos "
+                 "originais não são movidos, renomeados nem apagados.")
+        self.lbl_status.pack(anchor="w", pady=(2, 8))
+
+        linha_prog = ttk.Frame(corpo, style="Escuro.TFrame")
+        linha_prog.pack(fill="x", pady=(0, 10))
+        self.barra = tk.Canvas(
+            linha_prog, height=px(10), bg="#333333", highlightthickness=0, bd=0)
+        self.barra.pack(side="left", fill="x", expand=True)
+        self.barra.bind("<Configure>", lambda e: self._desenhar_progresso())
+        self.lbl_progresso = ttk.Label(
+            linha_prog, style="EscuroCinza.TLabel", text="")
+        self.lbl_progresso.pack(side="left", padx=(12, 0))
+
+        self.meio_ancora = ttk.Frame(corpo, style="Escuro.TFrame", height=0)
+        self.meio_ancora.pack(fill="x")
+        self.meio = ttk.Frame(corpo, style="Escuro.TFrame")
+        self.meio.pack(fill="both", expand=True)
+
+        esquerda = tk.Frame(self.meio, bg=self.COR_FUNDO_LISTA, width=px(290))
+        esquerda.pack(side="left", fill="y")
+        esquerda.pack_propagate(False)
+        self.lista = tk.Listbox(
+            esquerda, bg=self.COR_FUNDO_LISTA, fg="white", bd=0,
+            highlightthickness=0, activestyle="none",
+            selectbackground="#3a1214", selectforeground="white",
+            font=("Segoe UI", 10), exportselection=False)
+        barra_lista = ttk.Scrollbar(esquerda, command=self.lista.yview)
+        self.lista.configure(yscrollcommand=barra_lista.set)
+        barra_lista.pack(side="right", fill="y")
+        self.lista.pack(side="left", fill="both", expand=True,
+                        padx=(8, 0), pady=8)
+
+        direita = ttk.Frame(self.meio, style="Escuro.TFrame", padding=(18, 0, 0, 0))
+        direita.pack(side="left", fill="both", expand=True)
+        ttk.Label(direita, text="Arquivo", style="EscuroCinza.TLabel").pack(
+            anchor="w")
+        self.lbl_arquivo = tk.Label(
+            direita, text="…", bg=FUNDO_CARD, fg="white", anchor="w",
+            justify="left", wraplength=px(620), font=("Segoe UI", 15, "bold"))
+        self.lbl_arquivo.pack(anchor="w", fill="x")
+        self.lbl_opcoes = ttk.Label(
+            direita, style="EscuroCinza.TLabel",
+            text="Opções encontradas (a melhor já vem escolhida):")
+        self.lbl_opcoes.pack(anchor="w", pady=(10, 6))
+
+        self.area_opcoes = ttk.Frame(direita, style="Escuro.TFrame")
+        self.area_opcoes.pack(anchor="w", fill="x")
+        self.slots = []
+        largura, altura = (px(v) for v in self.TAM_OPCAO)
+
+        for i in range(3):
+            slot = ttk.Frame(self.area_opcoes, style="Escuro.TFrame")
+            slot.pack(side="left", padx=(0, px(18)), anchor="n")
+            canvas = tk.Canvas(
+                slot, width=largura, height=altura, bg="#222222",
+                highlightthickness=px(3), highlightbackground=FUNDO_CARD,
+                bd=0, cursor="hand2")
+            canvas.pack()
+            nome = tk.Label(
+                slot, text="", bg=FUNDO_CARD, fg="white", anchor="w",
+                justify="left", wraplength=largura,
+                font=("Segoe UI", 10, "bold"))
+            nome.pack(anchor="w", pady=(4, 0))
+            legenda = tk.Label(
+                slot, text="", bg=FUNDO_CARD, fg=COR_APAGADA, anchor="w",
+                justify="left", wraplength=largura, font=("Segoe UI", 8))
+            legenda.pack(anchor="w")
+
+            for widget in (canvas, nome, legenda):
+                widget.bind("<Button-1>", lambda e, j=i: self._escolher(j))
+
+            self.slots.append((slot, canvas, nome, legenda))
+
+        self.lbl_contagem = tk.Label(
+            direita, text="", bg=FUNDO_CARD, fg=self.COR_ATENCAO, anchor="w",
+            font=("Segoe UI", 10))
+        self.lbl_contagem.pack(anchor="w", pady=(10, 0))
+
+        rodape = ttk.Frame(corpo, style="Escuro.TFrame")
+        rodape.pack(fill="x", pady=(12, 0))
+        self.rodape = rodape
+        self.btn_pausar = ttk.Button(
+            rodape, text="Pausar", style="Escuro.TButton",
+            command=self._alternar_pausa)
+        self.btn_pausar.pack(side="left")
+        self.btn_cancelar = ttk.Button(
+            rodape, text="Cancelar", style="Escuro.TButton",
+            command=self._cancelar)
+        self.btn_cancelar.pack(side="left", padx=(8, 0))
+        self.btn_pular = ttk.Button(
+            rodape, text="Pular este", style="Escuro.TButton",
+            command=self._pular)
+        self.btn_pular.pack(side="left", padx=(px(40), 0))
+        self.btn_revisar = ttk.Button(
+            rodape, text="Revisar depois", style="Escuro.TButton",
+            command=lambda: self._confirmar(revisar=True))
+        self.btn_revisar.pack(side="left", padx=(8, 0))
+        self.btn_fundo = ttk.Button(
+            rodape, text="Rodar em 2º plano", style="Destaque.TButton",
+            command=self._alternar_segundo_plano)
+        self.btn_fundo.pack(side="right")
+        self._habilitar_item(False)
+
+    # ----- threads (nunca mexem no Tk: só escrevem na fila) -----
+
+    def _trabalho_varrer(self, raiz, catalogo):
+        try:
+            varredura = varrer_pasta(raiz, cancelamento=self._cancelamento)
+            arquivos = filtrar_arquivos(
+                [a for a in varredura["arquivos"] if not a["erro"]],
+                [c for c, *_ in TIPOS_BIBLIOTECA])
+            novos, ja_existiam = [], 0
+
+            for arquivo in arquivos:
+                if catalogo.item_do_arquivo(arquivo):
+                    ja_existiam += 1
+                else:
+                    novos.append(arquivo)
+
+            normais, intrusos = separar_intrusos(novos)
+            self._fila.put(("resumo", normais, intrusos, ja_existiam))
+        except Exception as erro:
+            self._fila.put(("falha", mensagem_de_erro(erro)))
+
+    def _trabalho_planejar(self, arquivos, raiz, catalogo, ja_existiam):
+        try:
+            planos = planejar_biblioteca(arquivos, raiz)
+
+            for plano in planos:
+                plano["existente"] = catalogo.item_com_titulo(
+                    plano["nome"], plano["tipo"])
+
+            self._fila.put(("plano", planos, ja_existiam))
+        except Exception as erro:
+            self._fila.put(("falha", mensagem_de_erro(erro)))
+
+    def _trabalho_opcoes(self, idx, plano):
+        try:
+            opcoes, melhor = buscar_opcoes_item(
+                plano, self._chaves, self._cancelamento)
+        except Exception as erro:
+            opcoes, melhor = [], None
+            self._fila.put(("aviso", mensagem_de_erro(erro)))
+
+        self._fila.put(("opcoes", idx, opcoes, melhor))
+
+    def _trabalho_dados(self, idx, j, opcao, tipo):
+        try:
+            dados = detalhar_candidato(opcao, tipo, self._chaves)
+        except Exception as erro:
+            dados = _dados_vazios(opcao.get("titulo", ""))
+            dados["erros"].append(mensagem_de_erro(erro))
+
+        self._fila.put(("dados", idx, j, dados))
+
+    def _ler_fila(self):
+        if not widget_existe(self):
+            return
+
+        try:
+            while True:
+                self._tratar(self._fila.get_nowait())
+        except queue.Empty:
+            pass
+
+        self.after(80, self._ler_fila)
+
+    def _tratar(self, msg):
+        tipo = msg[0]
+
+        if tipo == "resumo":
+            self._mostrar_resumo(msg[1], msg[2], msg[3])
+        elif tipo == "plano":
+            self._receber_plano(msg[1], msg[2])
+        elif tipo == "falha":
+            self.lbl_status.configure(text=f"Não foi possível ler a pasta: {msg[1]}")
+            self._terminar()
+        elif tipo == "opcoes" and msg[1] == self._idx:
+            self._receber_opcoes(msg[2], msg[3])
+        elif tipo == "dados" and msg[1] == self._idx:
+            self._buscando_dados.discard(msg[2])
+            self._dados[msg[2]] = msg[3]
+
+            if self._esperando_dados and msg[2] == self._escolha:
+                self._esperando_dados = False
+                self._cadastrar(self._revisar_pendente)
+
+    # ----- fluxo -----
+
+    def _mostrar_resumo(self, arquivos, intrusos, ja_existiam):
+        """Cartões por tipo (já marcados) e os «intrusos» já separados."""
+        self._arquivos = arquivos
+        self._intrusos = intrusos
+        self._ja_existiam = ja_existiam
+        self._incluidos = set()
+        self.vars_tipo = {}
+        contagem = {}
+
+        for arquivo in arquivos + [a for a, _ in intrusos]:
+            contagem[arquivo["categoria"]] = contagem.get(arquivo["categoria"], 0) + 1
+
+        nome_pasta = os.path.basename(self._raiz) or self._raiz
+
+        if not arquivos and not intrusos:
+            self.lbl_status.configure(
+                text="Nenhuma mídia nova encontrada nessa pasta"
+                + (f" ({ja_existiam} arquivo(s) já estavam no catálogo)."
+                   if ja_existiam else "."))
+            self._planos = []
+            self._terminar()
+            return
+
+        self.meio.pack_forget()
+        self.barra.master.pack_forget()
+
+        for botao in (self.btn_pausar, self.btn_pular, self.btn_revisar):
+            botao.pack_forget()
+
+        self.lbl_status.configure(
+            text="Marque o que entra no catálogo. Os arquivos originais não "
+                 "são movidos, renomeados nem apagados."
+            + (f" {ja_existiam} arquivo(s) já cadastrados foram deixados de lado."
+               if ja_existiam else ""))
+
+        painel = ttk.Frame(self.corpo, style="Escuro.TFrame")
+        painel.pack(fill="both", expand=True, before=self.rodape)
+        self.painel_resumo = painel
+        tk.Label(
+            painel, text=f"Encontrado em «{nome_pasta}»:", bg=FUNDO_CARD,
+            fg="white", font=("Segoe UI", 12, "bold")
+        ).pack(anchor="w", pady=(4, 10))
+
+        linha = ttk.Frame(painel, style="Escuro.TFrame")
+        linha.pack(anchor="w", fill="x")
+        self._cartoes = {}
+
+        for categoria, rotulo, icone, descricao, padrao in TIPOS_BIBLIOTECA:
+            qtd = contagem.get(categoria, 0)
+            var = tk.BooleanVar(value=padrao and qtd > 0)
+            self.vars_tipo[categoria] = var
+            cartao = tk.Frame(
+                linha, bg="#1c1c1c", width=px(196), height=px(140),
+                highlightthickness=px(3), cursor="hand2" if qtd else "")
+            cartao.pack(side="left", padx=(0, px(14)))
+            cartao.pack_propagate(False)
+            topo = tk.Frame(cartao, bg="#1c1c1c")
+            topo.pack(fill="x", padx=px(12), pady=(px(10), 0))
+            lbl_icone = tk.Label(topo, text=icone, bg="#1c1c1c",
+                                 font=("Segoe UI Symbol", 20, "bold"))
+            lbl_icone.pack(side="left")
+            lbl_marca = tk.Label(topo, bg="#1c1c1c", font=("Segoe UI Symbol", 15))
+            lbl_marca.pack(side="right")
+            lbl_nome = tk.Label(cartao, text=rotulo, bg="#1c1c1c", fg="white",
+                                font=("Segoe UI", 13, "bold"), anchor="w")
+            lbl_nome.pack(fill="x", padx=px(12), pady=(px(8), 0))
+            lbl_desc = tk.Label(cartao, text=descricao, bg="#1c1c1c",
+                                fg=COR_APAGADA, font=("Segoe UI", 8), anchor="w")
+            lbl_desc.pack(fill="x", padx=px(12))
+            lbl_qtd = tk.Label(cartao, text=f"{qtd} arquivo(s)", bg="#1c1c1c",
+                               font=("Segoe UI", 10, "bold"), anchor="w")
+            lbl_qtd.pack(fill="x", padx=px(12), pady=(px(4), 0))
+            self._cartoes[categoria] = (cartao, lbl_icone, lbl_marca, lbl_qtd, qtd)
+
+            if qtd:
+                for widget in (cartao, topo, lbl_icone, lbl_marca, lbl_nome,
+                               lbl_desc, lbl_qtd):
+                    widget.bind("<Button-1>",
+                                lambda e, c=categoria: self._alternar_tipo(c))
+
+        if contagem.get("Imagens") and not self.vars_tipo["Imagens"].get():
+            tk.Label(
+                painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 9),
+                text="Imagens vêm desmarcadas porque costumam ser capas e "
+                     "fotos soltas. Clique no cartão para incluir."
+            ).pack(anchor="w", pady=(px(8), 0))
+
+        if intrusos:
+            tk.Label(
+                painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 10),
+                text="Separados automaticamente (tipo diferente do resto da pasta):"
+            ).pack(anchor="w", pady=(px(16), px(6)))
+            lista = ttk.Frame(painel, style="Escuro.TFrame")
+            lista.pack(fill="x")
+            limite = 6
+
+            for i, (arquivo, motivo) in enumerate(intrusos[:limite]):
+                linha_i = tk.Frame(lista, bg="#1c1c1c")
+                linha_i.pack(fill="x", pady=(0, px(6)))
+                textos = tk.Frame(linha_i, bg="#1c1c1c")
+                textos.pack(side="left", fill="x", expand=True,
+                            padx=px(14), pady=px(6))
+                tk.Label(textos, text=arquivo["rel"], bg="#1c1c1c", fg="white",
+                         font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x")
+                tk.Label(textos, text=motivo, bg="#1c1c1c", fg=COR_APAGADA,
+                         font=("Segoe UI", 8), anchor="w").pack(fill="x")
+                botao = ttk.Button(linha_i, text="Incluir", style="Escuro.TButton")
+                botao.configure(command=lambda j=i, b=botao: self._alternar_intruso(j, b))
+                botao.pack(side="right", padx=px(10))
+
+            if len(intrusos) > limite:
+                tk.Label(
+                    painel, bg=FUNDO_CARD, fg=COR_APAGADA, font=("Segoe UI", 9),
+                    text=f"+ {len(intrusos) - limite} outro(s) separado(s) "
+                         "do mesmo jeito."
+                ).pack(anchor="w")
+
+        self.btn_fundo.configure(command=self._comecar)
+        self.btn_cancelar.configure(command=self.destroy)
+        self._atualizar_resumo()
+
+    def _alternar_tipo(self, categoria):
+        var = self.vars_tipo[categoria]
+        var.set(not var.get())
+        self._atualizar_resumo()
+
+    def _alternar_intruso(self, j, botao):
+        if j in self._incluidos:
+            self._incluidos.discard(j)
+            botao.configure(text="Incluir")
+        else:
+            self._incluidos.add(j)
+            botao.configure(text="✓ Incluído")
+
+        self._atualizar_resumo()
+
+    def _arquivos_escolhidos(self):
+        marcados = {c for c, v in self.vars_tipo.items() if v.get()}
+        escolhidos = [a for a in self._arquivos if a["categoria"] in marcados]
+        escolhidos += [a for j, (a, _) in enumerate(self._intrusos)
+                       if j in self._incluidos]
+        return escolhidos
+
+    def _atualizar_resumo(self):
+        for categoria, (cartao, icone, marca, qtd_lbl, qtd) in self._cartoes.items():
+            ligado = self.vars_tipo[categoria].get()
+            cor = COR_DESTAQUE if ligado else "#333333"
+            cartao.configure(highlightbackground=cor, highlightcolor=cor)
+            icone.configure(fg=COR_DESTAQUE if ligado else COR_APAGADA)
+            marca.configure(text="☑" if ligado else "☐",
+                            fg="white" if ligado else COR_APAGADA)
+            qtd_lbl.configure(fg="white" if ligado else COR_APAGADA)
+
+        total = len(self._arquivos_escolhidos())
+        self.btn_fundo.configure(
+            text=f"Importar {total} arquivo(s)",
+            state="normal" if total else "disabled")
+
+    def _comecar(self):
+        escolhidos = self._arquivos_escolhidos()
+
+        if not escolhidos:
+            return
+
+        self.painel_resumo.destroy()
+        self.barra.master.pack(fill="x", pady=(0, 10), before=self.meio_ancora)
+        self.meio.pack(fill="both", expand=True, before=self.rodape)
+        self.btn_pausar.pack(side="left", before=self.btn_cancelar)
+        self.btn_pular.pack(side="left", padx=(px(40), 0), after=self.btn_cancelar)
+        self.btn_revisar.pack(side="left", padx=(8, 0), after=self.btn_pular)
+        self.btn_cancelar.configure(command=self._cancelar)
+        self.btn_fundo.configure(text="Rodar em 2º plano", state="normal",
+                                 command=self._alternar_segundo_plano)
+        self.lbl_status.configure(text="Organizando os itens…")
+        threading.Thread(
+            target=self._trabalho_planejar,
+            args=(escolhidos, self._raiz, self._catalogo, self._ja_existiam),
+            daemon=True).start()
+
+    def _receber_plano(self, planos, ja_existiam):
+        self._planos = planos
+        self._contagem["ja_existiam"] = ja_existiam
+
+        if not planos:
+            self.lbl_status.configure(
+                text="Nenhuma mídia nova encontrada nessa pasta"
+                + (f" ({ja_existiam} arquivo(s) já estavam no catálogo)."
+                   if ja_existiam else "."))
+            self._terminar()
+            return
+
+        self.lbl_status.configure(
+            text=f"{len(planos)} item(ns) encontrados em "
+                 f"«{os.path.basename(self._raiz) or self._raiz}». "
+                 "Cada um é cadastrado com o que o app encontrar.")
+
+        for plano in planos:
+            self.lista.insert("end", f"  ·  {plano['origem']}")
+            self.lista.itemconfigure("end", foreground=COR_APAGADA)
+
+        self._proximo()
+
+    def _proximo(self):
+        self._parar_contagem()
+        self._idx += 1
+        self._desenhar_progresso()
+
+        if self._idx >= len(self._planos) or self._cancelamento.is_set():
+            self._terminar()
+            return
+
+        plano = self._planos[self._idx]
+
+        if plano.get("existente"):
+            self._ja_no_catalogo(plano["existente"])
+            return
+
+        self._opcoes, self._escolha = [], None
+        self._dados, self._buscando_dados = {}, set()
+        self._esperando_dados = False
+        self._marcar(self._idx, "⟳", "white")
+        self.lista.selection_clear(0, "end")
+        self.lista.selection_set(self._idx)
+        self.lista.see(min(len(self._planos) - 1, self._idx + 3))
+        self.lbl_arquivo.configure(text=plano["origem"])
+        self.lbl_opcoes.configure(
+            text=f"Buscando «{plano['nome']}»"
+                 + (f" ({plano['tipo'].lower()})" if plano["tipo"] else "")
+                 + "…")
+        self.lbl_contagem.configure(text="")
+        self._limpar_opcoes()
+        self._habilitar_item(False)
+        threading.Thread(
+            target=self._trabalho_opcoes, args=(self._idx, plano),
+            daemon=True).start()
+
+    def _ja_no_catalogo(self, existente):
+        self._contagem["no_catalogo"] += 1
+        self._marcar(self._idx, "=", COR_APAGADA,
+                     f"já no catálogo: {existente[1]}")
+        self.after(1 if self._segundo_plano else 250, self._proximo)
+
+    def _receber_opcoes(self, opcoes, melhor):
+        self._opcoes, self._escolha = opcoes, melhor
+        self._habilitar_item(True)
+
+        if not opcoes:
+            self.lbl_opcoes.configure(
+                text="Nada encontrado: vai ser cadastrado só com o nome e "
+                     "entrar em «Revisar depois».")
+        elif melhor is None:
+            self.lbl_opcoes.configure(
+                text="Nenhuma opção confiável. Clique numa capa para usar, "
+                     "ou deixe seguir: entra em «Revisar depois».")
+        else:
+            self.lbl_opcoes.configure(
+                text="Opções encontradas (a melhor já vem escolhida):")
+
+        self._desenhar_opcoes()
+
+        if melhor is not None:
+            self._pedir_dados(melhor)
+
+        self._iniciar_contagem(
+            SEGUNDOS_ESCOLHA_AUTO if opcoes else 1)
+
+    def _pedir_dados(self, j):
+        if j in self._dados or j in self._buscando_dados:
+            return
+
+        self._buscando_dados.add(j)
+        threading.Thread(
+            target=self._trabalho_dados,
+            args=(self._idx, j, self._opcoes[j], self._planos[self._idx]["tipo"]),
+            daemon=True).start()
+
+    def _escolher(self, j):
+        if j >= len(self._opcoes) or self._idx >= len(self._planos):
+            return
+
+        self._escolha = j
+        self._desenhar_opcoes()
+        self._pedir_dados(j)
+
+        if not self._pausado:
+            self._iniciar_contagem(1)
+
+    def _iniciar_contagem(self, segundos):
+        self._parar_contagem()
+        self._restante = 0 if self._segundo_plano else segundos
+        self._tique()
+
+    def _parar_contagem(self):
+        if self._job_contagem is not None:
+            try:
+                self.after_cancel(self._job_contagem)
+            except tk.TclError:
+                pass
+
+            self._job_contagem = None
+
+    def _tique(self):
+        self._job_contagem = None
+
+        if not widget_existe(self):
+            return
+
+        if self._pausado:
+            self.lbl_contagem.configure(text="Pausado.")
+            return
+
+        if self._restante <= 0:
+            self.lbl_contagem.configure(text="")
+            self._confirmar()
+            return
+
+        self.lbl_contagem.configure(
+            text=f"Segue sozinho em {self._restante} s…  "
+                 "(clique numa capa para trocar)" if self._opcoes
+            else f"Segue sozinho em {self._restante} s…")
+        self._restante -= 1
+        self._job_contagem = self.after(1000, self._tique)
+
+    def _confirmar(self, revisar=False):
+        if self._idx < 0 or self._idx >= len(self._planos):
+            return
+
+        self._parar_contagem()
+        self._habilitar_item(False)
+        self._revisar_pendente = revisar
+
+        if self._escolha is not None and self._escolha not in self._dados:
+            self._esperando_dados = True
+            self._pedir_dados(self._escolha)
+            self.lbl_contagem.configure(text="Baixando capa e detalhes…")
+            return
+
+        self._cadastrar(revisar)
+
+    def _pular(self):
+        if 0 <= self._idx < len(self._planos):
+            self._contagem["pulados"] += 1
+            self._marcar(self._idx, "–", COR_APAGADA)
+            self._proximo()
+
+    def _colecao_revisar_id(self):
+        if self._colecao_revisar is None:
+            existente = self.db._colecao_com_nome(COLECAO_REVISAR)
+            self._colecao_revisar = existente or self.db.criar_colecao(
+                COLECAO_REVISAR)
+
+        return self._colecao_revisar
+
+    def _cadastrar(self, revisar=False):
+        plano = self._planos[self._idx]
+        nome_base = separar_ano(plano["nome"])[0] or plano["nome"]
+        dados = self._dados.get(self._escolha) if self._escolha is not None \
+            else None
+        revisar = revisar or dados is None
+
+        def junta(chave, limite):
+            return ", ".join((dados or {}).get(chave, [])[:limite])
+
+        nome = (titulo_limpo_da_opcao(self._opcoes[self._escolha], nome_base)
+                if dados else nome_base)
+        ano = separar_ano(plano["nome"])[1]
+        existente = self._catalogo.item_com_titulo(
+            f"{nome} ({ano})" if ano else nome, plano["tipo"])
+
+        if existente:
+            self._ja_no_catalogo(existente)
+            return
+
+        capa = ""
+        tipo_item = plano["tipo"]
+
+        # O TMDB diz que é animação japonesa: cadastra como Anime.
+        if dados and tipo_item in ("Série", "Filme") and eh_anime_tmdb(
+                self._opcoes[self._escolha]):
+            tipo_item = "Anime"
+
+        if dados and dados.get("capa_bytes"):
+            try:
+                conteudo, ext = processar_capa(
+                    dados["capa_bytes"], MODO_CAPA_PREENCHER)
+                capa = gravar_capa_nova(conteudo, nome, ext)
+            except (ValueError, OSError):
+                capa = ""
+
+        try:
+            item_id = self.db.inserir(
+                nome, codificar_grupos(plano["grupos"]), capa,
+                junta("palavras_chave", MAX_PALAVRAS_CHAVE_AUTO),
+                junta("generos", MAX_GENEROS_AUTO),
+                participantes=junta("participantes", MAX_PARTICIPANTES_AUTO),
+                sinopse=(dados or {}).get("sinopse", ""),
+                tipo=tipo_item,
+                diretor=junta("diretor", MAX_DIRETORES_AUTO) or plano["autor"],
+                estudio=junta("estudio", MAX_ESTUDIOS_AUTO),
+            )
+
+            self._catalogo.registrar(
+                item_id, nome, tipo_item, plano["caminhos"])
+
+            if revisar:
+                self.db.adicionar_item_colecao(self._colecao_revisar_id(), item_id)
+        except (sqlite3.Error, ValueError) as erro:
+            self._contagem["erros"] += 1
+            self._marcar(self._idx, "✗", COR_ERRO_BUSCA, f"erro: {erro}")
+            self._proximo()
+            return
+
+        if revisar:
+            self._contagem["revisar"] += 1
+            self._marcar(self._idx, "!", self.COR_ATENCAO, f"{nome} (revisar)")
+        else:
+            self._contagem["novos"] += 1
+            self._marcar(self._idx, "✓", self.COR_OK, nome)
+
+        # Em 2º plano a tela principal vai mostrando os itens novos.
+        if self._segundo_plano and time.time() - self._ultima_atualizacao > 4:
+            self._ultima_atualizacao = time.time()
+
+            try:
+                self.ao_terminar(None)
+            except Exception:
+                pass
+
+        self._proximo()
+
+    def _terminar(self):
+        self._terminado = True
+        self._parar_contagem()
+        self._desenhar_progresso()
+        c = self._contagem
+        partes = [f"{c['novos'] + c['revisar']} cadastrado(s)"]
+
+        if c["revisar"]:
+            partes.append(f"{c['revisar']} para revisar")
+        if c["pulados"]:
+            partes.append(f"{c['pulados']} pulado(s)")
+        if c["no_catalogo"]:
+            partes.append(f"{c['no_catalogo']} item(ns) já estavam no catálogo")
+        if c["ja_existiam"]:
+            partes.append(f"{c['ja_existiam']} arquivo(s) já cadastrados")
+        if c["erros"]:
+            partes.append(f"{c['erros']} com erro")
+
+        if self._planos:
+            self.lbl_status.configure(text="Pronto: " + " · ".join(partes) + ".")
+
+        self.lbl_arquivo.configure(text="Importação concluída" if self._planos
+                                   else "Nada para importar")
+        self.lbl_opcoes.configure(text="")
+        self.lbl_contagem.configure(text="")
+        self._limpar_opcoes()
+
+        for botao in (self.btn_pausar, self.btn_pular, self.btn_revisar):
+            botao.pack_forget()
+
+        self.btn_cancelar.configure(text="Fechar", command=self.destroy)
+
+        if c["revisar"]:
+            self.btn_fundo.configure(
+                text="Ver itens para revisar",
+                command=lambda: self._fechar_e(self._colecao_revisar))
+        else:
+            self.btn_fundo.pack_forget()
+
+        if self._segundo_plano:
+            self._alternar_segundo_plano()
+
+        if c["novos"] or c["revisar"]:
+            try:
+                self.ao_terminar(None)
+            except Exception:
+                pass
+
+            notificar("Biblioteca importada: " + " · ".join(partes) + ".",
+                      "ok", chave="biblioteca")
+
+    def _fechar_e(self, colecao_id):
+        self.destroy()
+
+        try:
+            self.ao_terminar(colecao_id)
+        except Exception:
+            pass
+
+    # ----- controles -----
+
+    def _alternar_pausa(self):
+        self._pausado = not self._pausado
+        self.btn_pausar.configure(text="Continuar" if self._pausado else "Pausar")
+
+        if not self._pausado and self._opcoes is not None \
+                and self._job_contagem is None and not self._esperando_dados \
+                and 0 <= self._idx < len(self._planos) \
+                and str(self.btn_pular.cget("state")) != "disabled":
+            self._iniciar_contagem(1)
+        elif self._pausado:
+            self._parar_contagem()
+            self.lbl_contagem.configure(text="Pausado.")
+
+    def _cancelar(self):
+        if self._terminado or not self._planos:
+            self._cancelamento.set()
+            self.destroy()
+            return
+
+        if not messagebox.askyesno(
+            "Cancelar importação",
+            "Parar a importação? O que já foi cadastrado continua no catálogo.",
+            parent=self
+        ):
+            return
+
+        self._cancelamento.set()
+        self._parar_contagem()
+        self._idx = len(self._planos)
+        self._terminar()
+
+    def _alternar_segundo_plano(self):
+        self._segundo_plano = not self._segundo_plano
+
+        if self._segundo_plano:
+            self.meio.pack_forget()
+            self.lbl_status.pack_forget()
+
+            for botao in (self.btn_pular, self.btn_revisar):
+                botao.pack_forget()
+
+            self.btn_fundo.configure(text="Ver detalhes")
+            self.lbl_titulo.configure(text="⟳ Importando biblioteca")
+            self.minsize(px(420), px(110))
+            largura, altura = px(620), px(130)
+
+            try:
+                mestre = self.master
+                x = mestre.winfo_rootx() + mestre.winfo_width() - largura - px(20)
+                y = mestre.winfo_rooty() + mestre.winfo_height() - altura - px(20)
+                self.geometry(f"{largura}x{altura}+{max(0, x)}+{max(0, y)}")
+            except tk.TclError:
+                self.geometry(f"{largura}x{altura}")
+
+            if self._job_contagem is not None and not self._pausado:
+                self._iniciar_contagem(0)
+        else:
+            self.lbl_titulo.configure(text="Importar biblioteca")
+            self.lbl_status.pack(anchor="w", pady=(2, 8), after=self.lbl_titulo.master)
+            self.meio.pack(fill="both", expand=True, before=self.rodape)
+
+            if not self._terminado:
+                self.btn_pular.pack(side="left", padx=(px(40), 0), after=self.btn_cancelar)
+                self.btn_revisar.pack(side="left", padx=(8, 0), after=self.btn_pular)
+                self.btn_fundo.configure(text="Rodar em 2º plano")
+
+            self.minsize(px(760), px(520))
+            self.geometry(px_geo("1000x640"))
+            centralizar_janela(self, self.master)
+
+    def _habilitar_item(self, ativo):
+        estado = "normal" if ativo else "disabled"
+
+        for botao in (self.btn_pular, self.btn_revisar):
+            botao.configure(state=estado)
+
+    # ----- desenho -----
+
+    def _marcar(self, idx, simbolo, cor, texto=None):
+        plano = self._planos[idx]
+        self.lista.delete(idx)
+        self.lista.insert(idx, f"  {simbolo}  {texto or plano['origem']}")
+        self.lista.itemconfigure(idx, foreground=cor)
+
+    def _desenhar_progresso(self):
+        total = len(self._planos)
+        feitos = min(max(self._idx, 0), total) if not self._terminado else total
+        largura = max(1, self.barra.winfo_width())
+        self.barra.delete("all")
+
+        if total:
+            self.barra.create_rectangle(
+                0, 0, int(largura * feitos / total), px(10),
+                fill=COR_DESTAQUE, width=0)
+
+        texto = f"{feitos} de {total}" if total else ""
+
+        if self._contagem["revisar"]:
+            texto += f" · {self._contagem['revisar']} para revisar"
+
+        self.lbl_progresso.configure(text=texto)
+
+    def _limpar_opcoes(self):
+        self._fotos = []
+
+        ativo = 0 <= self._idx < len(self._planos) and not self._terminado
+
+        for slot, canvas, nome, legenda in self.slots:
+            canvas.delete("all")
+            canvas.configure(
+                highlightbackground=FUNDO_CARD,
+                bg="#222222" if ativo else FUNDO_CARD)
+            nome.configure(text="")
+            legenda.configure(text="")
+
+        if ativo:
+            _, canvas, _, _ = self.slots[0]
+            canvas.create_text(
+                px(self.TAM_OPCAO[0]) // 2, px(self.TAM_OPCAO[1]) // 2,
+                text="buscando…", fill=COR_APAGADA, font=("Segoe UI", 10))
+
+    def _desenhar_opcoes(self):
+        self._fotos = []
+        largura, altura = (px(v) for v in self.TAM_OPCAO)
+
+        for i, (slot, canvas, nome, legenda) in enumerate(self.slots):
+            canvas.delete("all")
+
+            if i >= len(self._opcoes):
+                canvas.configure(highlightbackground=FUNDO_CARD, bg=FUNDO_CARD)
+                nome.configure(text="")
+                legenda.configure(text="")
+                continue
+
+            opcao = self._opcoes[i]
+            canvas.configure(bg="#222222")
+            foto = None
+
+            if PIL_DISPONIVEL and opcao.get("miniatura"):
+                try:
+                    with Image.open(io.BytesIO(opcao["miniatura"])) as im:
+                        foto = ImageTk.PhotoImage(
+                            enquadrar_capa_auto(im, (largura, altura)))
+                except Exception:
+                    foto = None
+
+            if foto is not None:
+                canvas.create_image(0, 0, image=foto, anchor="nw")
+                self._fotos.append(foto)
+            else:
+                canvas.create_text(
+                    largura // 2, altura // 2, text="(sem capa)",
+                    fill=COR_APAGADA, font=("Segoe UI", 9))
+
+            escolhida = i == self._escolha
+            canvas.configure(
+                highlightbackground=COR_DESTAQUE if escolhida else FUNDO_CARD)
+            pct = opcao.get("porcentagem") or pontos_para_porcentagem(
+                opcao.get("pontos"))
+            selo = f"✓ {pct}%" if escolhida else f"{pct}%"
+            x2 = px(10) + px(9) * len(selo)
+            canvas.create_rectangle(
+                px(6), px(6), x2, px(26),
+                fill=COR_DESTAQUE if escolhida else "#000000", width=0)
+            canvas.create_text(
+                px(10), px(16), text=selo, anchor="w", fill="white",
+                font=("Segoe UI", 9, "bold"))
+
+            fonte = dict(FONTES_METADADOS).get(opcao.get("fonte"), "")
+            fonte = fonte.split(" ")[0] if fonte else ""
+            descricao = (opcao.get("descricao") or "").strip()
+            partes = [p for p in (
+                descricao[:60] if descricao else "",
+                str(opcao.get("ano") or "") if opcao.get("ano") and
+                str(opcao.get("ano")) not in descricao else "",
+                fonte) if p]
+            nome.configure(text=opcao.get("titulo", ""))
+            legenda.configure(text=" · ".join(partes))
+
+    def _ao_destruir(self, evento):
+        if evento.widget is self:
+            self._cancelamento.set()
+            self._parar_contagem()
+
 
 class JanelaImportarPasta(tk.Toplevel):
     """
@@ -10117,9 +12018,23 @@ class JanelaCadastro(tk.Toplevel):
         self._definir_ocupado(True, "Buscando...")
         fila = self._fila_auto
 
+        chaves = chaves_de_api(self.db) if eh_tipo_anime(tipo) else {}
+        self._chaves_auto = chaves
+
         def tarefa():
             try:
-                candidatos = buscar_candidatos(nome, tipo)
+                candidatos = []
+
+                # Anime: o TMDB tem a série com diretor e dubladores; a
+                # Wikipédia quase sempre devolve a página do mangá.
+                if chaves.get(FONTE_TMDB):
+                    try:
+                        candidatos = buscar_tmdb_pontuado(nome, tipo, chaves)
+                    except Exception:
+                        candidatos = []
+
+                if not candidatos:
+                    candidatos = buscar_candidatos(nome, tipo)
 
                 if not candidatos:
                     fila.put(("vazio", None))
@@ -10139,7 +12054,7 @@ class JanelaCadastro(tk.Toplevel):
                 fila.put(("erro", erro))
                 return
 
-            trabalho_coleta(fila, escolhido, tipo, somente_sinopse)
+            trabalho_coleta(fila, escolhido, tipo, somente_sinopse, chaves)
 
         threading.Thread(target=tarefa, daemon=True).start()
         self._agendar_verificacao_auto()
@@ -10207,9 +12122,10 @@ class JanelaCadastro(tk.Toplevel):
         lista.pack(fill="both", expand=True, padx=10, pady=4)
 
         for cand in candidatos:
+            ano = f" ({cand['ano']})" if cand.get("ano") else ""
             lista.insert(
                 tk.END,
-                f"{cand['titulo']} — {cand['descricao'] or 'sem descrição'}"
+                f"{cand['titulo']}{ano} — {cand['descricao'] or 'sem descrição'}"
             )
 
         lista.selection_set(0)
@@ -10249,7 +12165,7 @@ class JanelaCadastro(tk.Toplevel):
             target=trabalho_coleta,
             args=(
                 self._fila_auto, escolhido, self.var_tipo.get().strip(),
-                self._somente_sinopse
+                self._somente_sinopse, getattr(self, "_chaves_auto", {})
             ),
             daemon=True
         ).start()
@@ -12548,7 +14464,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("Netflix de Arquivos")
-        largura, altura = px(1150), px(720)
+        largura, altura = px(1280), px(720)
         largura = min(largura, int(self.root.winfo_screenwidth() * 0.92))
         altura = min(altura, int(self.root.winfo_screenheight() * 0.88))
         self.root.geometry(f"{largura}x{altura}")
@@ -12725,6 +14641,16 @@ class App:
             ferramentas,
             text="📂 Importar pasta",
             command=self.abrir_importador_pasta,
+            bg="#262626", fg="white",
+            activebackground="#3a3a3a", activeforeground="white",
+            bd=0, font=("Segoe UI", 9, "bold"),
+            padx=12, pady=6, cursor="hand2"
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Button(
+            ferramentas,
+            text="🎞 Importar biblioteca",
+            command=self.abrir_importador_biblioteca,
             bg="#262626", fg="white",
             activebackground="#3a3a3a", activeforeground="white",
             bd=0, font=("Segoe UI", 9, "bold"),
@@ -12919,6 +14845,20 @@ class App:
                     fade=False)
 
         JanelaOrganizarArquivos(self.root, self.db, item_id, concluido)
+
+    def abrir_importador_biblioteca(self, pasta_inicial=None):
+        self._fechar_sugestoes()
+
+        def terminou(colecao_id):
+            self._atualizar_filtros_disponiveis()
+
+            if colecao_id is not None:
+                self.abrir_colecao(colecao_id)
+            else:
+                self.recarregar()
+
+        JanelaImportarBiblioteca(
+            self.root, self.db, terminou, pasta_inicial=pasta_inicial)
 
     def abrir_importador_pasta(self, pasta_inicial=None):
         self._fechar_sugestoes()
