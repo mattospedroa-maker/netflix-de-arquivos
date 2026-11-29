@@ -21,7 +21,7 @@ chaves = na.chaves_de_api()
 if not chaves:
     print("\n(TMDB: sem chave no ambiente, pulando)")
 else:
-    for nome in ["Death Note", "Fullmetal Alchemist", "Shingeki no Kyojin", "Naruto", "Frieren"]:
+    for nome in ["Death Note", "Fullmetal Alchemist", "Shingeki no Kyojin", "Naruto", "Frieren", "Ousama Ranking", "Interstellar"]:
         try:
             cands = na.buscar_tmdb_pontuado(nome, "Anime", chaves)
             esc = na.escolher_automatico(cands) or (cands[0] if cands else None)
@@ -31,6 +31,7 @@ else:
             if esc:
                 d = na.detalhar_candidato(esc, "Anime", chaves)
                 print("   diretor:", d["diretor"][:3], "| elenco:", d["participantes"][:4], "| estúdio:", d["estudio"][:2], "| sinopse:", bool(d["sinopse"]))
+                print("   gêneros:", d["generos"], "| palavras:", d["palavras_chave"])
         except Exception as e:
             print("TMDB", nome, "ERRO", e)
 

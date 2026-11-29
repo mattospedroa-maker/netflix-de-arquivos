@@ -1205,7 +1205,7 @@ def ids_de_propriedades(claims, propriedades, limite):
     return []
 
 
-def rotulos_wikidata(ids):
+def rotulos_wikidata(ids, idiomas=("pt-br", "pt", "en")):
     """{id: rótulo em pt-br/pt/en}. Itens sem rótulo ficam de fora."""
     rotulos = {}
 
@@ -1213,13 +1213,14 @@ def rotulos_wikidata(ids):
         url = API_WIKIDATA + "?" + urllib.parse.urlencode({
             "action": "wbgetentities", "format": "json",
             "ids": "|".join(ids[i:i + 50]), "props": "labels",
-            "languages": "pt-br|pt|en", "languagefallback": 1,
+            "languages": "|".join(idiomas),
+            **({"languagefallback": 1} if "en" in idiomas else {}),
         })
 
         for qid, entidade in baixar_json(url).get("entities", {}).items():
             labels = entidade.get("labels") or {}
 
-            for idioma in ("pt-br", "pt", "en"):
+            for idioma in idiomas:
                 valor = (labels.get(idioma) or {}).get("value")
 
                 if valor:
@@ -1682,13 +1683,246 @@ def _nome_latino_tmdb(pessoa, chaves):
     return _NOMES_LATINOS_TMDB[pessoa["id"]]
 
 
+# Gêneros de série que o TMDB não traduz para o português.
+GENEROS_TMDB_PT = {
+    "action & adventure": "Ação e aventura", "sci-fi & fantasy":
+    "Ficção científica e fantasia", "war & politics": "Guerra e política",
+    "kids": "Infantil", "news": "Notícias", "reality": "Reality show",
+    "soap": "Novela", "talk": "Talk show", "action": "Ação",
+    "adventure": "Aventura", "animation": "Animação", "comedy": "Comédia",
+    "crime": "Crime", "documentary": "Documentário", "drama": "Drama",
+    "family": "Família", "fantasy": "Fantasia", "history": "História",
+    "horror": "Terror", "music": "Música", "mystery": "Mistério",
+    "romance": "Romance", "science fiction": "Ficção científica",
+    "thriller": "Suspense", "war": "Guerra", "western": "Faroeste",
+    "tv movie": "Filme para TV",
+}
+
+# Palavras-chave do TMDB (que só existem em inglês) mais comuns.
+# O que não estiver aqui é descartado, para nada entrar em inglês.
+PALAVRAS_TMDB_PT = {
+    # origem da obra
+    "based on manga": "Baseado em mangá", "based on novel or book":
+    "Baseado em livro", "based on novel": "Baseado em livro",
+    "based on comic": "Baseado em quadrinhos", "based on light novel":
+    "Baseado em light novel", "based on video game": "Baseado em videogame",
+    "based on true story": "Baseado em fatos reais", "based on a true story":
+    "Baseado em fatos reais", "based on play or musical": "Baseado em peça",
+    "based on young adult novel": "Baseado em livro juvenil",
+    "based on short story": "Baseado em conto", "based on tv series":
+    "Baseado em série", "based on anime": "Baseado em anime",
+    "based on web manga": "Baseado em mangá", "based on webcomic or webtoon":
+    "Baseado em webtoon", "based on fairy tale": "Baseado em conto de fadas",
+    "based on children's book": "Baseado em livro infantil",
+    "biography": "Biografia", "remake": "Remake", "sequel": "Sequência",
+    "prequel": "Prequela", "reboot": "Reboot", "spin off": "Spin-off",
+    "duringcreditsstinger": "Cena pós-créditos", "aftercreditsstinger":
+    "Cena pós-créditos",
+    # anime e gêneros de nicho
+    "anime": "Anime", "shounen": "Shōnen", "shonen": "Shōnen", "shoujo":
+    "Shōjo", "shojo": "Shōjo", "seinen": "Seinen", "josei": "Josei",
+    "isekai": "Isekai", "mecha": "Mecha", "magical girl": "Garota mágica",
+    "slice of life": "Cotidiano", "harem": "Harém", "samurai": "Samurai",
+    "ninja": "Ninja", "yakuza": "Yakuza", "superhero": "Super-herói",
+    "super power": "Superpoderes", "superpower": "Superpoderes",
+    "martial arts": "Artes marciais", "kung fu": "Kung fu", "sports":
+    "Esporte", "school": "Escola", "high school": "Ensino médio",
+    "school life": "Vida escolar", "coming of age": "Amadurecimento",
+    "dystopia": "Distopia", "post-apocalyptic future": "Pós-apocalipse",
+    "post-apocalyptic": "Pós-apocalipse", "cyberpunk": "Cyberpunk",
+    "steampunk": "Steampunk", "space opera": "Ópera espacial",
+    "time travel": "Viagem no tempo", "parallel world": "Mundo paralelo",
+    "alternate history": "História alternativa", "virtual reality":
+    "Realidade virtual", "artificial intelligence (a.i.)":
+    "Inteligência artificial", "artificial intelligence":
+    "Inteligência artificial", "robot": "Robô", "android": "Androide",
+    "cyborg": "Ciborgue", "alien": "Alienígena", "alien invasion":
+    "Invasão alienígena", "outer space": "Espaço sideral", "space":
+    "Espaço", "spaceship": "Nave espacial", "space travel":
+    "Viagem espacial", "planet": "Planeta", "mars": "Marte",
+    "astronaut": "Astronauta",
+    # fantasia e sobrenatural
+    "magic": "Magia", "witch": "Bruxa", "wizard": "Mago", "sorcerer":
+    "Feiticeiro", "dragon": "Dragão", "demon": "Demônio", "devil": "Diabo",
+    "angel": "Anjo", "god": "Deus", "gods": "Deuses", "mythology":
+    "Mitologia", "greek mythology": "Mitologia grega", "norse mythology":
+    "Mitologia nórdica", "ghost": "Fantasma", "spirit": "Espírito",
+    "supernatural": "Sobrenatural", "supernatural power":
+    "Poder sobrenatural", "vampire": "Vampiro", "werewolf": "Lobisomem",
+    "zombie": "Zumbi", "monster": "Monstro", "giant monster":
+    "Monstro gigante", "kaiju": "Kaiju", "curse": "Maldição", "elves":
+    "Elfos", "elf": "Elfo", "dwarf": "Anão", "fairy": "Fada", "fairy tale":
+    "Conto de fadas", "sword and sorcery": "Espada e feitiçaria",
+    "high fantasy": "Alta fantasia", "dark fantasy": "Fantasia sombria",
+    "medieval": "Medieval", "middle ages": "Idade Média", "knight":
+    "Cavaleiro", "castle": "Castelo", "kingdom": "Reino", "king": "Rei",
+    "queen": "Rainha", "prince": "Príncipe", "princess": "Princesa",
+    "royalty": "Realeza", "royal family": "Família real", "succession":
+    "Sucessão", "throne": "Trono", "empire": "Império", "emperor":
+    "Imperador", "quest": "Jornada", "journey": "Jornada", "adventurer":
+    "Aventureiro", "hero": "Herói", "villain": "Vilão", "sword": "Espada",
+    "shinigami": "Shinigami", "death": "Morte", "afterlife": "Vida após a morte",
+    "reincarnation": "Reencarnação", "immortality": "Imortalidade",
+    "prophecy": "Profecia", "chosen one": "O escolhido", "hell": "Inferno",
+    "heaven": "Céu", "exorcism": "Exorcismo", "possession": "Possessão",
+    "haunted house": "Casa assombrada", "occult": "Ocultismo",
+    "alchemy": "Alquimia", "pirate": "Pirata", "treasure": "Tesouro",
+    "treasure hunt": "Caça ao tesouro", "island": "Ilha", "sea": "Mar",
+    "ocean": "Oceano", "ship": "Navio",
+    # crime, ação e suspense
+    "detective": "Detetive", "police": "Polícia", "investigation":
+    "Investigação", "murder": "Assassinato", "serial killer":
+    "Serial killer", "assassin": "Assassino", "hitman": "Matador de aluguel",
+    "revenge": "Vingança", "heist": "Assalto", "bank robbery":
+    "Assalto a banco", "kidnapping": "Sequestro", "mafia": "Máfia",
+    "gangster": "Gângster", "gang": "Gangue", "drug dealer":
+    "Traficante", "drugs": "Drogas", "prison": "Prisão", "prison escape":
+    "Fuga da prisão", "escape": "Fuga", "spy": "Espião", "espionage":
+    "Espionagem", "secret agent": "Agente secreto", "conspiracy":
+    "Conspiração", "corruption": "Corrupção", "terrorism": "Terrorismo",
+    "hostage": "Refém", "survival": "Sobrevivência", "chase":
+    "Perseguição", "fight": "Luta", "tournament": "Torneio",
+    "competition": "Competição", "mystery": "Mistério", "psychological thriller":
+    "Suspense psicológico", "psychological": "Psicológico", "suspense":
+    "Suspense", "lawyer": "Advogado", "trial": "Julgamento", "court":
+    "Tribunal", "justice": "Justiça", "vigilante": "Justiceiro",
+    "notebook": "Caderno", "genius": "Gênio", "cat and mouse": "Gato e rato",
+    "mind game": "Jogo mental", "death game": "Jogo mortal",
+    # guerra e história
+    "war": "Guerra", "world war ii": "Segunda Guerra Mundial",
+    "world war i": "Primeira Guerra Mundial", "civil war": "Guerra civil",
+    "soldier": "Soldado", "army": "Exército", "military": "Militar",
+    "battle": "Batalha", "rebellion": "Rebelião", "revolution":
+    "Revolução", "historical": "Histórico", "period drama": "Drama de época",
+    "ancient rome": "Roma Antiga", "ancient greece": "Grécia Antiga",
+    "ancient egypt": "Egito Antigo", "feudal japan": "Japão feudal",
+    "edo period": "Período Edo", "19th century": "Século XIX",
+    "20th century": "Século XX", "1980s": "Anos 1980", "1990s": "Anos 1990",
+    "1970s": "Anos 1970", "1960s": "Anos 1960", "politics": "Política",
+    "president": "Presidente", "titan": "Titã", "titans": "Titãs",
+    "giant": "Gigante", "walls": "Muralhas", "humanity": "Humanidade",
+    # relações e sentimentos
+    "friendship": "Amizade", "love": "Amor", "romance": "Romance",
+    "first love": "Primeiro amor", "love triangle": "Triângulo amoroso",
+    "unrequited love": "Amor não correspondido", "forbidden love":
+    "Amor proibido", "marriage": "Casamento", "wedding": "Casamento",
+    "divorce": "Divórcio", "family": "Família", "family relationships":
+    "Relações familiares", "father son relationship": "Pai e filho",
+    "father daughter relationship": "Pai e filha",
+    "mother son relationship": "Mãe e filho",
+    "mother daughter relationship": "Mãe e filha", "brother":
+    "Irmão", "sister": "Irmã", "siblings": "Irmãos", "brothers": "Irmãos",
+    "sibling relationship": "Irmãos", "twins": "Gêmeos", "orphan":
+    "Órfão", "childhood": "Infância", "teenager": "Adolescente",
+    "adolescence": "Adolescência", "loneliness": "Solidão", "grief":
+    "Luto", "loss": "Perda", "betrayal": "Traição", "sacrifice":
+    "Sacrifício", "redemption": "Redenção", "forgiveness": "Perdão",
+    "trauma": "Trauma", "depression": "Depressão", "mental illness":
+    "Doença mental", "suicide": "Suicídio", "bullying": "Bullying",
+    "rivalry": "Rivalidade", "mentor": "Mentor", "teacher": "Professor",
+    "student": "Estudante", "coming out": "Saindo do armário", "lgbt":
+    "LGBT", "gay": "Gay", "lesbian": "Lésbica", "identity": "Identidade",
+    "self-discovery": "Autodescoberta", "hope": "Esperança",
+    "dream": "Sonho", "dreams": "Sonhos", "memory": "Memória",
+    "amnesia": "Amnésia", "disability": "Deficiência", "deaf":
+    "Surdez", "deaf-mute": "Surdo-mudo", "blindness": "Cegueira",
+    "sign language": "Língua de sinais", "illness": "Doença",
+    "cancer": "Câncer", "old age": "Velhice", "aging": "Envelhecimento",
+    "acceptance": "Aceitação", "ambition": "Ambição", "greed": "Ganância",
+    "power": "Poder", "freedom": "Liberdade", "slavery": "Escravidão",
+    "racism": "Racismo", "poverty": "Pobreza", "class differences":
+    "Diferenças sociais", "social issues": "Questões sociais",
+    "religion": "Religião", "faith": "Fé",
+    # lugares e cotidiano
+    "japan": "Japão", "tokyo": "Tóquio", "china": "China", "korea":
+    "Coreia", "new york city": "Nova York", "london, england": "Londres",
+    "paris, france": "Paris", "brazil": "Brasil", "rio de janeiro":
+    "Rio de Janeiro", "small town": "Cidade pequena", "village":
+    "Vilarejo", "city": "Cidade", "forest": "Floresta", "desert":
+    "Deserto", "jungle": "Selva", "mountain": "Montanha", "snow": "Neve",
+    "winter": "Inverno", "summer": "Verão", "christmas": "Natal",
+    "halloween": "Halloween", "road trip": "Viagem de carro", "travel":
+    "Viagem", "hospital": "Hospital", "doctor": "Médico", "nurse":
+    "Enfermeira", "music": "Música", "musical": "Musical", "band":
+    "Banda", "singer": "Cantor", "idol": "Ídolo", "dance": "Dança",
+    "art": "Arte", "artist": "Artista", "painter": "Pintor", "writer":
+    "Escritor", "photography": "Fotografia", "cooking": "Culinária",
+    "food": "Comida", "restaurant": "Restaurante", "chef": "Chef",
+    "business": "Negócios", "office": "Escritório", "workplace":
+    "Trabalho", "money": "Dinheiro", "gambling": "Jogos de azar",
+    "video game": "Videogame", "internet": "Internet", "social media":
+    "Redes sociais", "technology": "Tecnologia", "science": "Ciência",
+    "scientist": "Cientista", "experiment": "Experimento",
+    "genetic engineering": "Engenharia genética", "virus": "Vírus",
+    "pandemic": "Pandemia", "epidemic": "Epidemia", "nature": "Natureza",
+    "animals": "Animais", "animal": "Animal", "dog": "Cachorro", "cat":
+    "Gato", "horse": "Cavalo", "wolf": "Lobo", "dinosaur": "Dinossauro",
+    "shark": "Tubarão", "talking animal": "Animal falante",
+    "anthropomorphism": "Antropomorfismo", "zoo": "Zoológico",
+    "car": "Carro", "racing": "Corrida", "car race": "Corrida de carros",
+    "train": "Trem", "airplane": "Avião", "baseball": "Beisebol",
+    "basketball": "Basquete", "soccer": "Futebol", "football": "Futebol",
+    "volleyball": "Vôlei", "boxing": "Boxe", "tennis": "Tênis",
+    "swimming": "Natação", "wrestling": "Luta livre", "chess": "Xadrez",
+    "comedy": "Comédia", "parody": "Paródia", "satire": "Sátira",
+    "dark comedy": "Comédia sombria", "black comedy": "Comédia sombria",
+    "romantic comedy": "Comédia romântica", "absurd": "Absurdo",
+    "surreal": "Surreal", "nonlinear timeline": "Narrativa não linear",
+    "flashback": "Flashback", "anthology": "Antologia", "mockumentary":
+    "Falso documentário", "found footage": "Found footage",
+    "woman director": "Dirigido por mulher", "female protagonist":
+    "Protagonista feminina", "strong woman": "Mulher forte",
+    "gore": "Gore", "violence": "Violência", "blood": "Sangue",
+    "slasher": "Slasher", "body horror": "Horror corporal",
+    "cult film": "Filme cult", "independent film": "Filme independente",
+    "short film": "Curta-metragem", "silent film": "Filme mudo",
+    "black and white": "Preto e branco", "stop motion": "Stop motion",
+    "cgi": "Animação por computador", "computer animation":
+    "Animação por computador", "hand-drawn animation":
+    "Animação tradicional", "live action and animation":
+    "Live action e animação", "live action remake": "Remake live action",
+    "teen drama": "Drama adolescente", "medical drama": "Drama médico",
+    "legal drama": "Drama jurídico", "crime boss": "Chefão do crime",
+    "underworld": "Submundo", "hacker": "Hacker", "computer": "Computador",
+}
+
+
+def traduzir_genero_tmdb(nome):
+    return GENEROS_TMDB_PT.get(normalizar_texto(nome), nome)
+
+
+def traduzir_palavras_tmdb(palavras):
+    """Palavras-chave do TMDB em português; as sem tradução saem."""
+    return [PALAVRAS_TMDB_PT[normalizar_texto(p)] for p in palavras
+            if normalizar_texto(p) in PALAVRAS_TMDB_PT]
+
+
+def palavras_chave_wikidata(qid):
+    """Temas da obra no Wikidata, só com rótulo em português."""
+    url = API_WIKIDATA + "?" + urllib.parse.urlencode({
+        "action": "wbgetentities", "format": "json", "ids": qid,
+        "props": "claims",
+    })
+    claims = baixar_json(url).get("entities", {}).get(qid, {}).get(
+        "claims", {})
+    ids = []
+
+    # Junta todas as propriedades de tema (assunto, cenário, época).
+    for prop in PERFIS_PROPRIEDADES["audiovisual"]["palavras"]:
+        ids += ids_de_propriedades(claims, (prop,), MAX_PALAVRAS_CHAVE_AUTO)
+
+    ids = list(dict.fromkeys(ids))
+    rotulos = rotulos_wikidata(ids, ("pt-br", "pt")) if ids else {}
+    return [rotulos[i] for i in ids if rotulos.get(i)]
+
+
 def _detalhar_tmdb(cand, tipo, chaves):
     caminho = f"/{cand['media_type']}/{cand['id']}"
     eh_serie = cand["media_type"] == "tv"
     d = baixar_json(_tmdb_url(
         caminho, chaves,
-        append_to_response=("aggregate_credits,keywords" if eh_serie
-                            else "credits,keywords")
+        append_to_response=("aggregate_credits,keywords,external_ids"
+                            if eh_serie else "credits,keywords,external_ids")
     ))
     dados = _dados_vazios(cand["titulo"])
     dados["sinopse"] = (d.get("overview") or "").strip()
@@ -1702,7 +1936,10 @@ def _detalhar_tmdb(cand, tipo, chaves):
         except Exception as erro:
             dados["erros"].append(f"sinopse: {erro}")
 
-    dados["generos"] = [g["name"] for g in d.get("genres", []) if g.get("name")]
+    # Alguns gêneros de série o TMDB não traduz («Sci-Fi & Fantasy»).
+    dados["generos"] = list(dict.fromkeys(
+        traduzir_genero_tmdb(g["name"]) for g in d.get("genres", [])
+        if g.get("name")))
     creditos = d.get("aggregate_credits") or d.get("credits") or {}
     elenco = sorted(creditos.get("cast", []),
                     key=lambda p: p.get("order", 999))
@@ -1722,10 +1959,22 @@ def _detalhar_tmdb(cand, tipo, chaves):
         _limpar_rotulo(p["name"]) for p in d.get("production_companies", [])
         if p.get("name")
     ]
+    # Palavras-chave do TMDB só existem em inglês: primeiro os temas do
+    # Wikidata (em português), depois as do TMDB que a tabela traduz.
     palavras = d.get("keywords") or {}
+    do_wikidata = []
+    qid = (d.get("external_ids") or {}).get("wikidata_id")
+
+    if qid:
+        try:
+            do_wikidata = palavras_chave_wikidata(qid)
+        except Exception as erro:
+            dados["erros"].append(f"wikidata: {erro}")
+
     dados["palavras_chave"] = limpar_palavras_chave(
-        [k.get("name", "") for k in
-         (palavras.get("keywords") or palavras.get("results") or [])],
+        do_wikidata + traduzir_palavras_tmdb(
+            [k.get("name", "") for k in
+             (palavras.get("keywords") or palavras.get("results") or [])]),
         dados["generos"])
     _baixar_capa(cand.get("capa_url"), dados)
     return dados
