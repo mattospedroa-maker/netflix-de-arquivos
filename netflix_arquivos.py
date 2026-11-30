@@ -1915,18 +1915,219 @@ def importar_capa_arquivo(caminho, nome_base, modo=MODO_CAPA_PREENCHER):
     return gravar_capa_nova(dados, nome_base, ext)
 
 
-def centralizar_janela(janela, pai):
-    """Posiciona a janela no centro do pai, sempre dentro da tela."""
+# ---------- Janelas sempre no monitor do app ----------
+#
+# Sem posição explícita, o Windows abre toda janela nova no monitor
+# principal, mesmo com o app no secundário. Por isso TODA tk.Toplevel nasce
+# escondida e só aparece depois de centralizada sobre a janela que a abriu,
+# dentro da área útil (sem a barra de tarefas) do monitor dessa janela.
+# Janelas que definem a própria posição (popup de sugestões, cortina das
+# animações) continuam onde o código as coloca.
+
+_RE_TAMANHO_GEO = re.compile(r"^\s*=?(\d+)x(\d+)")
+_RE_POSICAO_GEO = re.compile(r"[+-]-?\d+[+-]-?\d+\s*$")
+
+
+def area_util_do_monitor(widget, x, y):
+    """(esq, topo, dir, base) da área útil do monitor que contém (x, y)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD),
+                            ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT),
+                            ("dwFlags", wintypes.DWORD)]
+
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.GetMonitorInfoW.argtypes = [
+                wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+            # 2 = MONITOR_DEFAULTTONEAREST
+            monitor = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+
+            if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                r = info.rcWork
+                return r.left, r.top, r.right, r.bottom
+        except Exception:
+            pass
+
     try:
-        janela.update_idletasks()
-        w, h = janela.winfo_reqwidth(), janela.winfo_reqheight()
-        x = pai.winfo_rootx() + (pai.winfo_width() - w) // 2
-        y = pai.winfo_rooty() + (pai.winfo_height() - h) // 2
-        x = max(0, min(x, janela.winfo_screenwidth() - w))
-        y = max(0, min(y, janela.winfo_screenheight() - h))
+        return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight()
+    except tk.TclError:
+        return 0, 0, 1920, 1080
+
+
+def _janela_de_referencia(janela, pai):
+    """A janela visível sobre a qual centralizar: a que abriu, ou a principal."""
+    candidatos = []
+
+    for w in (pai, janela._root() if janela is not None else None):
+        try:
+            if w is not None:
+                candidatos.append(w.winfo_toplevel())
+        except tk.TclError:
+            pass
+
+    for c in candidatos:
+        try:
+            if (c is not janela and c.winfo_viewable()
+                    and c.wm_state() in ("normal", "zoomed")):
+                return c
+        except tk.TclError:
+            pass
+
+    return None
+
+
+def _tamanho_da_janela(janela):
+    pedido = getattr(janela, "_tamanho_pedido", None)
+
+    if pedido:
+        return pedido
+
+    janela.update_idletasks()
+    return janela.winfo_reqwidth(), janela.winfo_reqheight()
+
+
+def posicao_no_monitor_do_app(janela, pai=None):
+    """(x, y) para a janela ficar centrada sobre `pai` no monitor dele."""
+    w, h = _tamanho_da_janela(janela)
+    ref = _janela_de_referencia(janela, pai)
+
+    if ref is not None:
+        cx = ref.winfo_rootx() + ref.winfo_width() // 2
+        cy = ref.winfo_rooty() + ref.winfo_height() // 2
+    else:
+        # App minimizado: usa o monitor onde está o mouse.
+        cx, cy = janela.winfo_pointerxy()
+
+    esq, topo, dir_, base = area_util_do_monitor(janela, cx, cy)
+    x = max(esq, min(cx - w // 2, dir_ - w))
+    y = max(topo, min(cy - h // 2, base - h))
+    return x, y
+
+
+def tamanho_maximo_no_monitor(janela, pai=None, fracao=0.8):
+    """Largura/altura máximas (fração da área útil do monitor do app)."""
+    ref = _janela_de_referencia(janela, pai)
+
+    try:
+        if ref is not None:
+            cx = ref.winfo_rootx() + ref.winfo_width() // 2
+            cy = ref.winfo_rooty() + ref.winfo_height() // 2
+        else:
+            cx, cy = janela.winfo_pointerxy()
+    except tk.TclError:
+        cx = cy = 0
+
+    esq, topo, dir_, base = area_util_do_monitor(janela, cx, cy)
+    return int((dir_ - esq) * fracao), int((base - topo) * fracao)
+
+
+def centralizar_janela(janela, pai):
+    """Posiciona a janela no centro do pai, dentro do monitor do pai."""
+    try:
+        x, y = posicao_no_monitor_do_app(janela, pai)
         janela.geometry(f"+{x}+{y}")
     except tk.TclError:
         pass
+
+
+def agarrar_ao_mostrar(janela):
+    """grab_set (janela modal) assim que a janela estiver visível."""
+    def tentar(restantes=20):
+        if not widget_existe(janela):
+            return
+        try:
+            if janela.winfo_viewable():
+                janela.grab_set()
+                return
+        except tk.TclError:
+            pass
+        if restantes:
+            janela.after(25, lambda: tentar(restantes - 1))
+
+    janela.after_idle(tentar)
+
+
+_toplevel_init_original = tk.Toplevel.__init__
+_toplevel_geometry_original = tk.Toplevel.wm_geometry
+
+
+def _toplevel_init(self, *args, **kwargs):
+    _toplevel_init_original(self, *args, **kwargs)
+    self._tamanho_pedido = None
+    self._posicao_pedida = False
+
+    try:
+        self.withdraw()
+        self.after_idle(lambda: _mostrar_no_monitor_do_app(self))
+    except tk.TclError:
+        pass
+
+
+def _toplevel_geometry(self, newGeometry=None):
+    if newGeometry:
+        texto = str(newGeometry)
+        tamanho = _RE_TAMANHO_GEO.match(texto)
+
+        if tamanho:
+            self._tamanho_pedido = (int(tamanho[1]), int(tamanho[2]))
+        if _RE_POSICAO_GEO.search(texto):
+            self._posicao_pedida = True
+
+    return _toplevel_geometry_original(self, newGeometry)
+
+
+def _mostrar_no_monitor_do_app(janela):
+    if not widget_existe(janela):
+        return
+
+    try:
+        # O próprio código já mostrou, ou a janela cuida de si (cortina).
+        if (janela.wm_state() != "withdrawn"
+                or getattr(janela, "_fora_da_regra_monitor", False)):
+            return
+
+        if not getattr(janela, "_posicao_pedida", False):
+            pai = janela.master if janela.master is not None else None
+            x, y = posicao_no_monitor_do_app(janela, pai)
+            _toplevel_geometry_original(janela, f"+{x}+{y}")
+
+        janela.deiconify()
+    except tk.TclError:
+        pass
+
+
+tk.Toplevel.__init__ = _toplevel_init
+tk.Toplevel.wm_geometry = tk.Toplevel.geometry = _toplevel_geometry
+
+
+def _posicionar_dialogo_simples(w, parent=None):
+    """Substitui o do simpledialog, que prende a caixa no monitor principal."""
+    w.wm_withdraw()
+    w.update_idletasks()
+
+    try:
+        x, y = posicao_no_monitor_do_app(w, parent)
+        _toplevel_geometry_original(w, f"+{x}+{y}")
+        w._posicao_pedida = True
+    except tk.TclError:
+        pass
+
+    w.wm_deiconify()
+
+
+if hasattr(simpledialog, "_place_window"):
+    simpledialog._place_window = _posicionar_dialogo_simples
 
 
 def descartar_capa_orfa(db, caminho, ignorar_ids=()):
@@ -2068,8 +2269,7 @@ class JanelaCapaAmpliada(tk.Toplevel):
         self.title(nome or "Capa")
         self.transient(master)
         self.resizable(False, False)
-        limite = (int(self.winfo_screenwidth() * 0.8),
-                  int(self.winfo_screenheight() * 0.8))
+        limite = tamanho_maximo_no_monitor(self, master, 0.8)
         self.foto = foto_ampliada(caminho, limite)
         self.lbl = tk.Label(
             self, bg="#000000", fg=COR_APAGADA, cursor="hand2",
@@ -7894,7 +8094,7 @@ class DialogoEscolha(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", lambda: self._escolher(None))
         self.bind("<Escape>", lambda e: self._escolher(None))
         self.update_idletasks()
-        self.grab_set() if self.winfo_viewable() else None
+        agarrar_ao_mostrar(self)
 
     def _escolher(self, chave):
         self.resultado = chave
@@ -12443,6 +12643,7 @@ class TransicaoTela:
             return self.cortina
 
         cortina = tk.Toplevel(self.root)
+        cortina._fora_da_regra_monitor = True  # aparece só quando animar
         cortina.withdraw()
         cortina.overrideredirect(True)
         cortina.configure(bg=FUNDO)
