@@ -50,6 +50,7 @@ Execução:
 """
 
 import base64
+import functools
 import webbrowser
 import os
 import sys
@@ -567,8 +568,7 @@ def instalar_roda_local(janela):
                 unidades = -1 if delta > 0 else 1
 
         try:
-            destino.yview_scroll(unidades, "units")
-            notificar_rolagem(destino)
+            rolar_roda_suave(destino, unidades)
         except tk.TclError:
             return
 
@@ -677,6 +677,92 @@ def animar_scroll_pixels(
             pass
 
     passo()
+
+
+def rolar_roda_suave(canvas, unidades):
+    """
+    Rolagem da roda do mouse deslizando em vez de pular. Cada giro anda a
+    mesma distância de antes (3 «unidades» do canvas); giros seguidos
+    somam ao destino e a animação só acelera, sem recomeçar do zero.
+    Com as animações desligadas, volta a pular direto.
+    """
+    if not CONFIG_ANIM.ativo():
+        canvas.yview_scroll(unidades, "units")
+        notificar_rolagem(canvas)
+        return
+
+    bbox = bbox_conteudo(canvas)
+
+    if not bbox:
+        return
+
+    total = bbox[3] - bbox[1]
+    visivel = canvas.winfo_height()
+
+    if total <= visivel or total <= 0:
+        return
+
+    passo_px = float(canvas.cget("yscrollincrement") or 0)
+
+    if passo_px <= 0:
+        passo_px = visivel / 10       # o que o Tk usa como «unidade»
+
+    limite = max(total - visivel, 0) / total
+    atual = canvas.yview()[0]
+    alvo = getattr(canvas, "_alvo_roda", None)
+    animando = getattr(canvas, "_job_scroll_vertical", None) is not None
+
+    base = alvo if (alvo is not None and animando) else atual
+    alvo = max(0.0, min(base + unidades * passo_px / total, limite))
+    canvas._alvo_roda = alvo
+
+    if animando and getattr(canvas, "_roda_ativa", False):
+        return        # o quadro em andamento já persegue o novo destino
+
+    cancelar_job(canvas, getattr(canvas, "_job_scroll_vertical", None))
+    canvas._job_scroll_vertical = None
+    canvas._roda_ativa = True
+    meio_pixel = 0.5 / total
+
+    def quadro():
+        canvas._job_scroll_vertical = None
+
+        if not widget_existe(canvas):
+            return
+
+        destino = canvas._alvo_roda
+        posicao = canvas.yview()[0]
+        falta = destino - posicao
+
+        try:
+            if abs(falta) <= meio_pixel * 2:
+                canvas.yview_moveto(destino)
+                canvas._roda_ativa = False
+                canvas._alvo_roda = None
+                notificar_rolagem(canvas)
+                return
+
+            # Aproximação exponencial: rápida no começo, macia no fim.
+            andar = falta * 0.35
+            minimo = 1.0 / total
+
+            if abs(andar) < minimo:
+                andar = minimo if falta > 0 else -minimo
+
+            canvas.yview_moveto(posicao + andar)
+            notificar_rolagem(canvas)
+
+            if canvas.yview()[0] == posicao:
+                # Não andou (conteúdo encolheu no meio do caminho): para.
+                canvas._roda_ativa = False
+                canvas._alvo_roda = None
+                return
+
+            canvas._job_scroll_vertical = canvas.after(15, quadro)
+        except tk.TclError:
+            canvas._roda_ativa = False
+
+    quadro()
 
 
 # ---------- Codificação de arquivos/grupos ----------
@@ -946,11 +1032,26 @@ PERFIS_PROPRIEDADES = {
 }
 
 
-def normalizar_texto(texto):
-    """Minúsculas, sem acentos e com espaços normalizados."""
-    texto = unicodedata.normalize("NFKD", texto or "")
+@functools.lru_cache(maxsize=65536)
+def _normalizar_texto(texto):
+    texto = unicodedata.normalize("NFKD", texto)
     texto = "".join(c for c in texto if not unicodedata.combining(c))
     return " ".join(texto.casefold().split())
+
+
+def normalizar_texto(texto):
+    """
+    Minúsculas, sem acentos e com espaços normalizados. Guarda o resultado:
+    cada troca de tela normaliza os textos do catálogo inteiro e quase
+    sempre são os mesmos (era ~60 ms por troca com 1.500 itens).
+    """
+    if not texto:
+        return ""
+
+    if not isinstance(texto, str):
+        texto = str(texto)
+
+    return _normalizar_texto(texto)
 
 
 def separar_ano(nome):
@@ -10467,10 +10568,16 @@ class CacheFotos:
     - _fotos: PhotoImage por (capa, largura, altura), com limite LRU. Antes
       o dicionário crescia sem parar. Os widgets guardam a própria
       referência, então remover do cache não apaga o que está na tela.
+    - _prontas: a mesma thread que lê a capa já a redimensiona para os
+      tamanhos que a tela usa (grade e as escalas do carrossel). Assim a
+      interface só converte a imagem pronta em PhotoImage, sem ler nem
+      redimensionar nada: era isso que engasgava ao rolar os carrosséis.
     """
 
     MAX_FOTOS = 500
     MAX_BASES = 240
+    MAX_PRONTAS = 1200
+    ESCALAS_PRONTAS = (1.0, 0.9, 0.8, 0.7)   # grade e carrosséis
     TAM_BASE = (
         int(TAM_CAPA[0] * ESCALA_MAX_CAPA),
         int(TAM_CAPA[1] * ESCALA_MAX_CAPA)
@@ -10479,6 +10586,7 @@ class CacheFotos:
     def __init__(self):
         self._fotos = OrderedDict()
         self._bases = OrderedDict()
+        self._prontas = OrderedDict()       # (capa, larg, alt) -> PIL.Image
         self._lock = threading.RLock()      # protege _bases e a fila
         self._fila = deque()                # capas a decodificar em 2º plano
         self._worker = None
@@ -10531,9 +10639,62 @@ class CacheFotos:
                 caminho = self._fila.popleft()
 
             try:
-                self._base(caminho)
+                base = self._base(caminho)
+
+                if base is not None:
+                    for escala in self.ESCALAS_PRONTAS:
+                        self._preparar(caminho, base, *self.tamanho_em(escala))
             except Exception:
                 pass
+
+    @staticmethod
+    def tamanho_em(escala):
+        """Tamanho exato da capa nessa escala (o mesmo usado ao desenhar)."""
+        return (
+            max(1, int(TAM_CAPA[0] * escala)),
+            max(1, int(TAM_CAPA[1] * escala)))
+
+    def _preparar(self, capa_path, base, largura, altura):
+        """Redimensiona a base (fora da interface) e guarda o resultado."""
+        chave = (capa_path, largura, altura)
+
+        with self._lock:
+            if chave in self._prontas:
+                return
+
+        if base.size == (largura, altura):
+            imagem = base
+        else:
+            imagem = base.resize((largura, altura), FILTRO_REDIM)
+
+        with self._lock:
+            self._prontas[chave] = imagem
+
+            if len(self._prontas) > self.MAX_PRONTAS:
+                self._prontas.popitem(last=False)
+
+    def _pronta(self, capa_path, largura, altura):
+        with self._lock:
+            return self._prontas.get((capa_path or "", largura, altura))
+
+    def foto_pronta(self, capa_path, largura, altura):
+        """
+        Como foto(), mas devolve None (sem ler nada do disco) se a capa
+        ainda não foi lida; nesse caso pede a leitura em segundo plano.
+        """
+        chave = (capa_path or "", largura, altura)
+
+        if (
+            chave in self._fotos or not PIL_DISPONIVEL
+            or self._pronta(capa_path, largura, altura) is not None
+        ):
+            return self.foto(capa_path, largura, altura)
+
+        if not self.base_pronta(capa_path):
+            self.pre_carregar([capa_path], urgente=True)
+            return None
+
+        return self.foto(capa_path, largura, altura)
 
     def placeholder(self, largura, altura):
         """Retângulo cinza (capa ainda carregando), compartilhado."""
@@ -10634,12 +10795,16 @@ class CacheFotos:
             return self.foto(capa_path, largura, altura)
 
         fracao = passo / self.PASSOS_HOVER
-        base = self._base(capa_path)
+        escala = 1.0 + (self.ZOOM_HOVER * fracao if zoom else 0.0)
+        pronta = (
+            self._pronta(capa_path, largura, altura) if escala == 1.0 else None)
+        base = None if pronta is not None else self._base(capa_path)
 
-        if base is None:
+        if pronta is not None:
+            imagem = pronta
+        elif base is None:
             imagem = Image.new("RGB", (largura, altura), "#333333")
         else:
-            escala = 1.0 + (self.ZOOM_HOVER * fracao if zoom else 0.0)
             tam = (round(largura * escala), round(altura * escala))
             imagem = base.resize(tam, FILTRO_REDIM)
             esq = (tam[0] - largura) // 2
@@ -10666,14 +10831,17 @@ class CacheFotos:
             foto.put("#333333", to=(0, 0, largura, altura))
             return foto
 
-        base = self._base(capa_path)
+        imagem = self._pronta(capa_path, largura, altura)
 
-        if base is None:
-            imagem = Image.new("RGB", (largura, altura), "#333333")
-        elif base.size == (largura, altura):
-            imagem = base
-        else:
-            imagem = base.resize((largura, altura), FILTRO_REDIM)
+        if imagem is None:
+            base = self._base(capa_path)
+
+            if base is None:
+                imagem = Image.new("RGB", (largura, altura), "#333333")
+            elif base.size == (largura, altura):
+                imagem = base
+            else:
+                imagem = base.resize((largura, altura), FILTRO_REDIM)
 
         return ImageTk.PhotoImage(imagem)
 
@@ -12842,6 +13010,8 @@ class CarrosselLinha(tk.Frame):
         self._fila_movimento = 0       # no máx. 1 movimento esperando
         self._ultima_interacao = 0.0   # clique/tecla: segura o autoplay
         self._info_img = {}            # id do item -> (imagem_id, x, cy, escala)
+        self._pendentes = {}           # imagem_id -> (capa, escala) ainda sem capa
+        self.job_capas = None
         self._hover_id = None
         self._hover_img = None
         self._hover_t = 0.0
@@ -12999,6 +13169,60 @@ class CarrosselLinha(tk.Frame):
             self.cache_imgs
         )
 
+    INTERVALO_CAPAS_MS = 30
+
+    def _imagem_ou_placeholder(self, capa, escala):
+        """
+        Capa pronta, ou o quadro cinza enquanto ela é lida em segundo plano
+        (devolve também se ficou pendente). Ler e redimensionar as capas aqui
+        travava a rolagem a cada linha nova que aparecia.
+        """
+        largura, altura = CacheFotos.tamanho_em(escala)
+        foto = self.cache_imgs.foto_pronta(capa, largura, altura)
+
+        if foto is None:
+            return self.cache_imgs.placeholder(largura, altura), True
+
+        return foto, False
+
+    def _agendar_capas(self):
+        if (
+            self._pendentes and self.job_capas is None
+            and widget_existe(self)
+        ):
+            self.job_capas = self.after(
+                self.INTERVALO_CAPAS_MS, self._completar_capas)
+
+    def _completar_capas(self):
+        """Troca os quadros cinza pelas capas que já foram lidas."""
+        self.job_capas = None
+
+        if not widget_existe(self.canvas):
+            return
+
+        inicio = time.perf_counter()
+
+        for imagem_id, (capa, escala) in list(self._pendentes.items()):
+            if imagem_id == self._hover_img:
+                continue      # o hover já desenha essa capa
+
+            largura, altura = CacheFotos.tamanho_em(escala)
+
+            if not self.cache_imgs.base_pronta(capa):
+                continue
+
+            foto = self.cache_imgs.foto(capa, largura, altura)
+            del self._pendentes[imagem_id]
+
+            if self.canvas.type(imagem_id):
+                self.canvas.itemconfigure(imagem_id, image=foto)
+                self.canvas.image_refs[imagem_id] = foto
+
+            if time.perf_counter() - inicio > 0.008:
+                break
+
+        self._agendar_capas()
+
     def _desenhar(self):
         if not widget_existe(self.canvas):
             return
@@ -13006,6 +13230,7 @@ class CarrosselLinha(tk.Frame):
         canvas = self.canvas
         canvas.delete("all")
         canvas.image_refs = {}
+        self._pendentes = {}
         self._item_por_id = {}
         self._info_img = {}
         self._anim_hover.cancelar()
@@ -13033,12 +13258,15 @@ class CarrosselLinha(tk.Frame):
         for offset, idx, escala in self._posicoes(largura):
             x = centro_x + offset * self.largura_slot
             item = self.itens[idx]
-            foto = self._obter_imagem(item[3], escala)
+            foto, pendente = self._imagem_ou_placeholder(item[3], escala)
 
             imagem_id = canvas.create_image(
                 x, centro_y, image=foto, tags=("mov", "alvo")
             )
             canvas.image_refs[imagem_id] = foto
+
+            if pendente:
+                self._pendentes[imagem_id] = (item[3], escala)
             self._info_img[item[0]] = (imagem_id, x, centro_y, escala)
 
             texto_id = canvas.create_text(
@@ -13057,6 +13285,8 @@ class CarrosselLinha(tk.Frame):
 
             if self.acoes is not None:
                 self._desenhar_marcas(item, x, centro_y, escala)
+
+        self._agendar_capas()
 
     def _desenhar_marcas(self, item, x, centro_y, escala):
         """Coração (canto direito) e pasta (canto esquerdo) sobre a capa."""
@@ -13291,9 +13521,16 @@ class CarrosselLinha(tk.Frame):
                     (i for i in self.itens if i[0] == self._hover_id), None)
 
                 if info and dados and self.canvas.type(info[0]):
-                    foto = self._obter_imagem(dados[3], info[3])
+                    foto, pendente = self._imagem_ou_placeholder(
+                        dados[3], info[3])
                     self.canvas.itemconfigure(info[0], image=foto)
                     self.canvas.image_refs[info[0]] = foto
+
+                    if pendente:
+                        self._pendentes[info[0]] = (dados[3], info[3])
+                        self._agendar_capas()
+                    else:
+                        self._pendentes.pop(info[0], None)
 
         self._hover_id = self._hover_img = None
         self._hover_t = 0.0
@@ -13427,7 +13664,9 @@ class CarrosselLinha(tk.Frame):
         if event.widget is self:
             self._anim_hover.cancelar()
 
-            for atributo in ("job_autoplay", "job_animacao", "job_redesenho"):
+            for atributo in (
+                "job_autoplay", "job_animacao", "job_redesenho", "job_capas"
+            ):
                 cancelar_job(self, getattr(self, atributo))
                 setattr(self, atributo, None)
 
@@ -13961,6 +14200,37 @@ class LinhasVirtuais(tk.Frame):
                 self._ativas[indice] = (bloco, carrossel, id_janela)
 
             self._colocar(indice, self._ativas[indice][2])
+
+        self._pre_carregar(ultima)
+
+    LINHAS_PRE_CARGA = 2
+    CAPAS_POR_LINHA = 8       # as que aparecem primeiro (início e fim da fila)
+
+    def _pre_carregar(self, ultima):
+        """
+        Pede em segundo plano as capas das próximas linhas: quando elas
+        entram na tela as capas já estão prontas (sem quadro cinza).
+        """
+        cache = None
+
+        for _, carrossel, _ in self._ativas.values():
+            cache = getattr(carrossel, "cache_imgs", None)
+            break
+
+        if cache is None:
+            return
+
+        caminhos = []
+        metade = self.CAPAS_POR_LINHA // 2
+
+        for indice in range(ultima + 1, min(
+                len(self.secoes), ultima + 1 + self.LINHAS_PRE_CARGA)):
+            itens = self.secoes[indice][1]
+            escolhidos = itens if len(itens) <= self.CAPAS_POR_LINHA else (
+                list(itens[:metade + 1]) + list(itens[-metade:]))
+            caminhos.extend(item[3] for item in escolhidos if item[3])
+
+        cache.pre_carregar(caminhos)
 
     @property
     def carrosseis(self):
