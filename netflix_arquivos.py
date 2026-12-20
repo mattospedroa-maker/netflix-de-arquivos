@@ -23,6 +23,9 @@ Recursos:
 - Importar pasta: prévia editável, ordem natural, temporada/episódio
   sugeridos, grupos por subpasta, duplicatas e importação para item
   novo ou existente (varredura em segundo plano, com cancelamento).
+- Filmes, séries, animes etc. buscam no TMDB sozinhos ao cadastrar: só os
+  campos vazios são preenchidos, outras capas trocam a escolha com um
+  clique e «Usar outra fonte» abre a pesquisa completa.
 - Pesquisa de metadados em várias fontes (Wikipédia/Wikidata, TMDB e
   Open Library) com revisão campo a campo: nada é sobrescrito sem marcar.
 - Seleção múltipla e edição em lote (gêneros, palavras-chave,
@@ -1704,6 +1707,93 @@ def buscar_tmdb_pontuado(nome, tipo, chaves):
         cand["pontos"] = pontuar_tmdb(cand, base or nome, tipo, ano)
 
     return sorted(candidatos, key=lambda c: -c["pontos"])[:5]
+
+
+# ---------- Busca automática no TMDB (cadastro) ----------
+# Filme, série, anime etc. buscam no TMDB sozinhos assim que o nome é
+# digitado; só os campos vazios são preenchidos e dá para trocar pela
+# segunda ou terceira opção com um clique.
+
+ESPERA_BUSCA_TMDB_MS = 1000     # espera o usuário parar de digitar o nome
+MAX_OPCOES_TMDB_AUTO = 3
+MIN_PONTOS_TMDB_AUTO = 2.0      # ao menos parte do título bate
+CAMPOS_TEXTO_AUTO = (
+    ("generos", "var_generos", MAX_GENEROS_AUTO),
+    ("participantes", "var_participantes", MAX_PARTICIPANTES_AUTO),
+    ("diretor", "var_diretor", MAX_DIRETORES_AUTO),
+    ("estudio", "var_estudio", MAX_ESTUDIOS_AUTO),
+    ("palavras_chave", "var_palavras", MAX_PALAVRAS_CHAVE_AUTO),
+)
+
+
+def tipo_aceita_tmdb(tipo, tem_videos=False):
+    """
+    Filme, série, anime, desenho, documentário e novela buscam no TMDB.
+    Sem tipo conhecido, decide pelos arquivos: vídeos também buscam.
+    """
+    chaves = chaves_do_tipo(tipo)
+
+    if chaves:
+        return any(c in TIPOS_AUDIOVISUAIS for c in chaves)
+
+    return bool(tem_videos)
+
+
+def grupos_tem_videos(grupos):
+    """True se a maior parte dos arquivos do item são vídeos."""
+    caminhos = [c for _, arquivos in grupos or [] for _, c in arquivos]
+
+    if not caminhos:
+        return False
+
+    videos = sum(1 for c in caminhos
+                 if categoria_do_arquivo(os.path.basename(c)) == "Vídeos")
+    return videos * 2 >= len(caminhos)
+
+
+def tipo_do_resultado_tmdb(cand):
+    """Tipo sugerido para o campo «O que é?» quando ele está vazio."""
+    if eh_anime_tmdb(cand):
+        return "Anime"
+
+    return "Série" if cand.get("media_type") == "tv" else "Filme"
+
+
+def busca_tmdb_automatica(nome, tipo, chaves, cancelamento=None):
+    """
+    Roda numa thread. -> (opções até 3 com «miniatura» e «porcentagem»,
+    dados detalhados da primeira ou None se não houver confiança).
+    Levanta ErroFonte sem chave e OSError sem rede.
+    """
+    if not (chaves or {}).get(FONTE_TMDB):
+        raise ErroFonte("sem chave do TMDB")
+
+    opcoes = [c for c in buscar_tmdb_pontuado(nome, tipo, chaves)
+              ][:MAX_OPCOES_TMDB_AUTO]
+
+    for opcao in opcoes:
+        opcao["porcentagem"] = pontos_para_porcentagem(opcao.get("pontos"))
+        opcao["miniatura"] = None
+
+        if cancelamento is not None and cancelamento.is_set():
+            return [], None
+
+        if opcao.get("capa_url"):
+            try:
+                conteudo = _requisitar(opcao["capa_url"], 15, MAX_BYTES_CAPA)
+
+                if _imagem_valida(conteudo):
+                    opcao["miniatura"] = conteudo
+            except Exception:
+                pass
+
+    if not opcoes or opcoes[0].get("pontos", 0) < MIN_PONTOS_TMDB_AUTO:
+        return opcoes, None
+
+    if cancelamento is not None and cancelamento.is_set():
+        return [], None
+
+    return opcoes, detalhar_candidato(opcoes[0], tipo, chaves)
 
 
 def _diretores_tmdb(creditos):
@@ -11323,6 +11413,449 @@ class JanelaAnimacoes(tk.Toplevel):
 
 # ---------- Cadastro ----------
 
+class FaixaTmdb(ttk.Frame):
+    """
+    Faixa do cadastro (opção B): busca no TMDB sozinha quando o item é
+    filme, série, anime etc., preenche só os campos vazios e mostra as
+    capas das opções mais prováveis; um clique numa capa troca os dados.
+    «Usar outra fonte» abre a Pesquisar metadados; «Desfazer» devolve os
+    campos ao que eram. O `host` é o formulário (JanelaCadastro ou
+    AssistenteCadastro): var_nome, var_tipo, var_generos..., texto_sinopse,
+    capa_selecionada, grupos, _gravar_capa e _definir_capa.
+    """
+
+    FUNDO_OK = "#10251a"
+    BORDA_OK = "#2f7d43"
+    FUNDO_AVISO = "#2a2410"
+    BORDA_AVISO = "#8a6d1a"
+    VERDE = "#6fd68a"
+    AMARELO = "#f5c518"
+
+    def __init__(self, pai, host, estilo=None):
+        super().__init__(pai, **({"style": estilo} if estilo else {}))
+        self.host = host
+        self._fila = queue.Queue()
+        self._geracao = 0
+        self._cancelamento = threading.Event()
+        self._job_espera = None
+        self._job_fila = None
+        self._escrevendo = False
+        self._ultima_chave = None
+        self._pausado_em = None     # nome em que o usuário clicou «Desfazer»
+        self._opcoes = []
+        self._escolha = None
+        self._aplicado = {}         # campo -> valor que a faixa escreveu
+        self._fotos = []
+        self.caixa = None
+
+        for var in (host.var_nome, host.var_tipo):
+            var.trace_add("write", lambda *_: self.agendar())
+
+        self.bind("<Destroy>", self._ao_destruir, add="+")
+        self.after_idle(lambda: self.agendar(imediato=True))
+
+    # ----- quando buscar -----
+
+    def _tem_videos(self):
+        return grupos_tem_videos(getattr(self.host, "grupos", []))
+
+    def _campos_vazios(self):
+        """Algum campo que a faixa preencheria está vazio (ou é dela)?"""
+        h = self.host
+
+        for campo, nome_var, _ in CAMPOS_TEXTO_AUTO:
+            if campo in self._aplicado or not getattr(h, nome_var).get().strip():
+                return True
+
+        return (
+            "sinopse" in self._aplicado or "capa" in self._aplicado
+            or not h.texto_sinopse.get("1.0", tk.END).strip()
+            or not h.capa_selecionada
+        )
+
+    def agendar(self, imediato=False):
+        """Chamado quando nome, tipo ou arquivos mudam."""
+        if self._escrevendo or not widget_existe(self):
+            return
+
+        if self._job_espera is not None:
+            self.after_cancel(self._job_espera)
+
+        self._job_espera = self.after(
+            1 if imediato else ESPERA_BUSCA_TMDB_MS, self._talvez_buscar)
+
+    def _talvez_buscar(self, forcar=False):
+        self._job_espera = None
+        nome = self.host.var_nome.get().strip()
+        tipo = self.host.var_tipo.get().strip()
+        tipo_busca = "" if "tipo" in self._aplicado else tipo
+        chave = (normalizar_texto(nome), normalizar_texto(tipo_busca))
+
+        if self._pausado_em is not None:
+            if normalizar_texto(nome) == self._pausado_em:
+                return
+
+            self._pausado_em = None
+
+        if not nome or not tipo_aceita_tmdb(tipo_busca, self._tem_videos()):
+            if not self._aplicado:
+                self._cancelar()
+                self._esconder()
+
+            return
+
+        if not forcar and (chave == self._ultima_chave
+                           or not self._campos_vazios()):
+            return
+
+        chaves = chaves_de_api(self.host.db)
+
+        if not chaves.get(FONTE_TMDB):
+            self._ultima_chave = chave
+            self._mostrar_aviso(
+                "Falta a chave do TMDB para buscar os dados sozinho "
+                "(Dados → 🔑 Chave do TMDB).", tentar=False)
+            return
+
+        self._ultima_chave = chave
+        self._cancelar()
+        self._geracao += 1
+        geracao, cancelamento = self._geracao, self._cancelamento
+        self._mostrar_buscando(f"🔎 Buscando «{nome}» no TMDB…")
+
+        def tarefa():
+            try:
+                opcoes, dados = busca_tmdb_automatica(
+                    nome, tipo_busca, chaves, cancelamento)
+                self._fila.put((geracao, "opcoes", (opcoes, dados)))
+            except Exception as erro:
+                self._fila.put((geracao, "erro", erro))
+
+        threading.Thread(target=tarefa, daemon=True).start()
+        self._agendar_fila()
+
+    def _cancelar(self):
+        self._cancelamento.set()
+        self._cancelamento = threading.Event()
+        self._geracao += 1
+
+    def _agendar_fila(self):
+        if self._job_fila is None and widget_existe(self):
+            self._job_fila = self.after(120, self._ler_fila)
+
+    def _ler_fila(self):
+        self._job_fila = None
+
+        if not widget_existe(self):
+            return
+
+        pendente = True
+
+        while True:
+            try:
+                geracao, tipo_msg, conteudo = self._fila.get_nowait()
+            except queue.Empty:
+                break
+
+            if geracao != self._geracao:
+                continue
+
+            pendente = False
+
+            if tipo_msg == "opcoes":
+                self._receber_opcoes(*conteudo)
+            elif tipo_msg == "dados":
+                self._aplicar(conteudo[0], conteudo[1])
+            elif tipo_msg == "erro":
+                self._receber_erro(conteudo)
+
+        if pendente:
+            self._agendar_fila()
+
+    def _receber_opcoes(self, opcoes, dados):
+        self._opcoes = opcoes
+
+        if not opcoes:
+            self._reverter()
+            self._mostrar_aviso(
+                f"Nada encontrado no TMDB para «{self.host.var_nome.get().strip()}».")
+            return
+
+        if dados is None:
+            self._reverter()
+            self._escolha = None
+            self._mostrar_opcoes(
+                "Não tive certeza", "Clique na capa certa para usar os dados.")
+            return
+
+        self._aplicar(0, dados)
+
+    def _receber_erro(self, erro):
+        if isinstance(erro, ErroFonte):
+            texto = "Falta a chave do TMDB (Dados → 🔑 Chave do TMDB)."
+        elif isinstance(erro, urllib.error.HTTPError) and erro.code in (401, 403):
+            texto = "O TMDB recusou a chave (Dados → 🔑 Chave do TMDB)."
+        else:
+            texto = f"Não deu para buscar no TMDB: {mensagem_de_erro(erro)}"
+
+        self._ultima_chave = None
+        self._mostrar_aviso(texto)
+
+    # ----- escolher outra capa -----
+
+    def _escolher(self, indice):
+        if indice == self._escolha or indice >= len(self._opcoes):
+            return
+
+        opcao = self._opcoes[indice]
+        self._cancelar()
+        geracao, chaves = self._geracao, chaves_de_api(self.host.db)
+        tipo = "" if "tipo" in self._aplicado else self.host.var_tipo.get().strip()
+        self._mostrar_buscando(f"Trazendo os dados de «{opcao['titulo']}»…")
+
+        def tarefa():
+            try:
+                dados = detalhar_candidato(opcao, tipo, chaves)
+                self._fila.put((geracao, "dados", (indice, dados)))
+            except Exception as erro:
+                self._fila.put((geracao, "erro", erro))
+
+        threading.Thread(target=tarefa, daemon=True).start()
+        self._agendar_fila()
+
+    # ----- aplicar / desfazer -----
+
+    def _valor_atual(self, campo):
+        h = self.host
+
+        if campo == "sinopse":
+            return h.texto_sinopse.get("1.0", tk.END).strip()
+
+        if campo == "capa":
+            return h.capa_selecionada or ""
+
+        if campo == "tipo":
+            return h.var_tipo.get().strip()
+
+        nome_var = next(n for c, n, _ in CAMPOS_TEXTO_AUTO if c == campo)
+        return getattr(h, nome_var).get().strip()
+
+    def _escrever(self, campo, valor):
+        self._escrevendo = True
+
+        try:
+            h = self.host
+
+            if campo == "sinopse":
+                h.texto_sinopse.delete("1.0", tk.END)
+                h.texto_sinopse.insert("1.0", valor)
+            elif campo == "tipo":
+                h.var_tipo.set(valor)
+            else:
+                nome_var = next(n for c, n, _ in CAMPOS_TEXTO_AUTO if c == campo)
+                getattr(h, nome_var).set(valor)
+        finally:
+            self._escrevendo = False
+
+    def _reverter(self, campos=None):
+        """Limpa o que a faixa escreveu e o usuário ainda não mexeu."""
+        for campo, valor in list(self._aplicado.items()):
+            if campos is not None and campo not in campos:
+                continue
+
+            if self._valor_atual(campo) == valor:
+                if campo == "capa":
+                    self.host._definir_capa(None)
+                else:
+                    self._escrever(campo, "")
+
+            del self._aplicado[campo]
+
+    def _aplicar(self, indice, dados):
+        self._reverter()
+        self._escolha = indice
+        h = self.host
+
+        for campo, nome_var, limite in CAMPOS_TEXTO_AUTO:
+            if dados.get(campo) and not getattr(h, nome_var).get().strip():
+                valor = ", ".join(dados[campo][:limite])
+                self._escrever(campo, valor)
+                self._aplicado[campo] = valor
+
+        sinopse = (dados.get("sinopse") or "").strip()
+
+        if sinopse and not self._valor_atual("sinopse"):
+            self._escrever("sinopse", sinopse)
+            self._aplicado["sinopse"] = sinopse
+
+        opcao = self._opcoes[indice] if indice < len(self._opcoes) else {}
+
+        if opcao and not self._valor_atual("tipo"):
+            tipo = tipo_do_resultado_tmdb(opcao)
+            self._escrever("tipo", tipo)
+            self._aplicado["tipo"] = tipo
+
+        if dados.get("capa_bytes") and not h.capa_selecionada:
+            try:
+                h._gravar_capa(dados["capa_bytes"], dados.get("capa_ext", ".jpg"))
+                self._aplicado["capa"] = h.capa_selecionada or ""
+            except OSError:
+                pass
+
+        titulo = opcao.get("titulo") or dados.get("titulo", "")
+        ano = f" · {opcao['ano']}" if opcao.get("ano") else ""
+        pct = opcao.get("porcentagem")
+        self._mostrar_opcoes(
+            "✔ Dados do TMDB" + (f" · {pct}%" if pct else ""),
+            f"{titulo}{ano}",
+            "Não é esse? Clique em outra capa." if len(self._opcoes) > 1
+            else ("Nada de novo: os campos já estavam preenchidos."
+                  if not self._aplicado else ""))
+
+    def _desfazer(self):
+        self._cancelar()
+        self._reverter()
+        self._escolha = None
+        self._pausado_em = normalizar_texto(self.host.var_nome.get().strip())
+        self._mostrar_aviso(
+            "Desfeito: os campos voltaram ao que eram. A busca volta se "
+            "você mudar o nome.", tentar=False, cor_ok=True)
+
+    def _outra_fonte(self):
+        h = self.host
+        auto = dict(self._aplicado)
+
+        def atuais():
+            # O que veio do TMDB conta como vazio: a revisão já vem marcada.
+            valores = h._valores_atuais()
+
+            for campo, valor in auto.items():
+                if campo in valores and valores[campo] == valor:
+                    valores[campo] = ""
+
+            return valores
+
+        def aplicar(campos, dados):
+            for campo, marcado in campos.items():
+                if marcado:
+                    self._aplicado.pop(campo, None)
+
+            h._aplicar_selecao_metadados(campos, dados)
+
+        JanelaPesquisaMetadados(
+            h, h.db, h.var_nome.get().strip(), h.var_tipo.get().strip(),
+            atuais, aplicar)
+
+    def tentar_de_novo(self):
+        self._ultima_chave = None
+        self._talvez_buscar(forcar=True)
+
+    # ----- desenho -----
+
+    def _nova_caixa(self, fundo, borda):
+        if self.caixa is not None:
+            self.caixa.destroy()
+
+        self._fotos = []
+        self.caixa = tk.Frame(self, bg=fundo, highlightthickness=1,
+                              highlightbackground=borda, padx=px(8), pady=px(6))
+        self.caixa.pack(fill="x", pady=(0, px(8)))
+        return self.caixa
+
+    def _botao(self, pai, texto, comando, fundo):
+        return tk.Button(
+            pai, text=texto, command=comando, bg="#2a2a2a", fg="white",
+            activebackground="#3a3a3a", activeforeground="white",
+            relief="flat", bd=0, padx=px(10), pady=px(3), cursor="hand2",
+            font=("Segoe UI", 9), highlightthickness=0)
+
+    def _esconder(self):
+        if self.caixa is not None:
+            self.caixa.destroy()
+            self.caixa = None
+
+    def _mostrar_buscando(self, texto):
+        caixa = self._nova_caixa(self.FUNDO_OK, self.BORDA_OK)
+        tk.Label(caixa, text=texto, bg=self.FUNDO_OK, fg="#cfcfcf",
+                 font=("Segoe UI", 9)).pack(side="left")
+
+    def _mostrar_aviso(self, texto, tentar=True, cor_ok=False):
+        fundo = self.FUNDO_OK if cor_ok else self.FUNDO_AVISO
+        caixa = self._nova_caixa(fundo, self.BORDA_OK if cor_ok else self.BORDA_AVISO)
+        tk.Label(caixa, text=texto, bg=fundo,
+                 fg="#cfcfcf" if cor_ok else self.AMARELO,
+                 font=("Segoe UI", 9), wraplength=px(420), justify="left",
+                 anchor="w").pack(side="left", fill="x", expand=True)
+        self._botao(caixa, "Usar outra fonte", self._outra_fonte, fundo
+                    ).pack(side="right", padx=(px(6), 0))
+
+        if tentar:
+            self._botao(caixa, "↻ Tentar de novo", self.tentar_de_novo, fundo
+                        ).pack(side="right")
+
+    def _mostrar_opcoes(self, titulo, linha, dica=""):
+        caixa = self._nova_caixa(self.FUNDO_OK, self.BORDA_OK)
+        capas = tk.Frame(caixa, bg=self.FUNDO_OK)
+        capas.pack(side="left", padx=(0, px(10)))
+
+        for i, opcao in enumerate(self._opcoes):
+            escolhida = i == self._escolha
+            largura, altura = (px(48), px(70)) if escolhida else (px(40), px(58))
+            canvas = tk.Canvas(
+                capas, width=largura, height=altura, bg="#222222",
+                highlightthickness=2, cursor="hand2",
+                highlightbackground=self.VERDE if escolhida else self.FUNDO_OK)
+            canvas.pack(side="left", padx=(0, px(4)), anchor="s")
+            foto = None
+
+            if PIL_DISPONIVEL and opcao.get("miniatura"):
+                try:
+                    with Image.open(io.BytesIO(opcao["miniatura"])) as im:
+                        foto = ImageTk.PhotoImage(
+                            enquadrar_capa_auto(im, (largura, altura)))
+                except Exception:
+                    foto = None
+
+            if foto is not None:
+                canvas.create_image(0, 0, image=foto, anchor="nw")
+                self._fotos.append(foto)
+            else:
+                canvas.create_text(
+                    largura // 2, altura // 2, width=largura - 4,
+                    text=opcao.get("titulo", "")[:24], fill="#cfcfcf",
+                    font=("Segoe UI", 7))
+
+            ano = f" ({opcao['ano']})" if opcao.get("ano") else ""
+            canvas.bind("<Button-1>", lambda e, i=i: self._escolher(i))
+            dica_texto = f"{opcao.get('titulo', '')}{ano} · {opcao.get('porcentagem', '')}%"
+            canvas.bind("<Enter>", lambda e, t=dica_texto: self._dica.configure(text=t))
+            canvas.bind("<Leave>", lambda e: self._dica.configure(text=self._dica_padrao))
+
+        texto = tk.Frame(caixa, bg=self.FUNDO_OK)
+        texto.pack(side="left", fill="x", expand=True)
+        tk.Label(texto, text=titulo, bg=self.FUNDO_OK, fg=self.VERDE,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        tk.Label(texto, text=linha, bg=self.FUNDO_OK, fg="#e8e8e8",
+                 font=("Segoe UI", 9), wraplength=px(380), justify="left"
+                 ).pack(anchor="w")
+        self._dica_padrao = dica
+        self._dica = tk.Label(texto, text=dica, bg=self.FUNDO_OK, fg="#9a9a9a",
+                              font=("Segoe UI", 8))
+        self._dica.pack(anchor="w")
+        botoes = tk.Frame(texto, bg=self.FUNDO_OK)
+        botoes.pack(anchor="w", pady=(px(4), 0))
+        self._botao(botoes, "Usar outra fonte", self._outra_fonte, self.FUNDO_OK
+                    ).pack(side="left", padx=(0, px(6)))
+
+        if self._aplicado:
+            self._botao(botoes, "Desfazer", self._desfazer, self.FUNDO_OK
+                        ).pack(side="left")
+
+    def _ao_destruir(self, event):
+        if event.widget is self:
+            self._cancelamento.set()
+
+
 class JanelaCadastro(tk.Toplevel):
     def __init__(
         self, master, db, on_salvar, item=None,
@@ -11384,6 +11917,9 @@ class JanelaCadastro(tk.Toplevel):
         extras = self.db.obter_extras(item[0]) if item else {}
 
         self.var_nome = tk.StringVar(value=item[1] if item else nome_inicial)
+        # Faixa do TMDB: aparece sozinha no topo quando há o que mostrar.
+        self._quadro_faixa_tmdb = ttk.Frame(self.form)
+        self._quadro_faixa_tmdb.pack(fill="x")
         self._campo("Nome de exibição (ex: Bíblia):", self.var_nome)
 
         ttk.Label(
@@ -11645,6 +12181,8 @@ class JanelaCadastro(tk.Toplevel):
         self._estado_inicial = (
             None if self._importacao_inicial else self._estado_formulario()
         )
+        self.faixa_tmdb = FaixaTmdb(self._quadro_faixa_tmdb, self)
+        self.faixa_tmdb.pack(fill="x")
 
     def _estado_formulario(self):
         return (
@@ -12012,6 +12550,11 @@ class JanelaCadastro(tk.Toplevel):
 
         for rotulo, caminho in self.grupos[self.grupo_selecionado_idx][1]:
             self.listbox.insert(tk.END, f"{rotulo}  →  {caminho}")
+
+        faixa = getattr(self, "faixa_tmdb", None)
+
+        if faixa is not None:
+            faixa.agendar()
 
     def _escolher_capa(self):
         JanelaSeletorCapa(
@@ -12571,6 +13114,8 @@ class AssistenteCadastro(tk.Toplevel):
         self.barra = ttk.Progressbar(
             topo, maximum=len(self.PASSOS), style="Escuro.Horizontal.TProgressbar")
         self.barra.pack(fill="x", pady=(6, 0))
+        self._quadro_faixa_tmdb = ttk.Frame(topo, style="Escuro.TFrame")
+        self._quadro_faixa_tmdb.pack(fill="x", pady=(8, 0))
 
         self.area = ttk.Frame(self, padding=14, style="Escuro.TFrame")
         self.area.pack(fill="both", expand=True)
@@ -12595,6 +13140,9 @@ class AssistenteCadastro(tk.Toplevel):
         self.texto_sinopse.insert("1.0", self._sinopse_inicial)
         self._mostrar_passo(0)
         self._estado_inicial = self._estado()
+        self.faixa_tmdb = FaixaTmdb(
+            self._quadro_faixa_tmdb, self, estilo="Escuro.TFrame")
+        self.faixa_tmdb.pack(fill="x")
 
     # ----- estado -----
 
@@ -12756,6 +13304,11 @@ class AssistenteCadastro(tk.Toplevel):
 
         total = sum(len(a) for _, a in self.grupos)
         self.var_contagem.set(f"{total} arquivo(s) em {len(self.grupos)} grupo(s)")
+
+        faixa = getattr(self, "faixa_tmdb", None)
+
+        if faixa is not None:
+            faixa.agendar()
 
     def _importar_pasta(self):
         def receber(grupos, nome, raiz):
